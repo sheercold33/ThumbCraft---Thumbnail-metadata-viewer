@@ -2,6 +2,7 @@
 
 mod catalog;
 mod cdr;
+mod clipboard;
 mod config;
 mod cpt;
 mod dds;

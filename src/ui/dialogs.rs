@@ -24,10 +24,10 @@ pub fn show_preferences_dialog(ctx: &egui::Context, app: &mut ThumbCraftApp, pal
     egui::Window::new("Preferences & UI Customization")
         .open(&mut open)
         .resizable(true)
-        .default_width(580.0)
-        .default_height(500.0)
+        .default_width(740.0)
+        .default_height(550.0)
         .show(ctx, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(
                     &mut app.prefs_tab,
                     PrefsTab::Ghostscript,
@@ -40,12 +40,14 @@ pub fn show_preferences_dialog(ctx: &egui::Context, app: &mut ThumbCraftApp, pal
                     "Thumbnails & Captions",
                 );
                 ui.selectable_value(&mut app.prefs_tab, PrefsTab::Tasks, "Tasks");
+                ui.selectable_value(&mut app.prefs_tab, PrefsTab::AppHotkeys, "App Hotkeys");
+                ui.selectable_value(&mut app.prefs_tab, PrefsTab::FileTypes, "File Types");
             });
             ui.separator();
 
             egui::ScrollArea::vertical()
                 .id_salt("prefs_body_scroll")
-                .max_height(400.0)
+                .max_height(450.0)
                 .show(ui, |ui| match app.prefs_tab {
                     PrefsTab::Ghostscript => {
                         show_gs_prefs(ui, app, pal, &mut trigger_rescan);
@@ -68,6 +70,12 @@ pub fn show_preferences_dialog(ctx: &egui::Context, app: &mut ThumbCraftApp, pal
                     PrefsTab::Tasks => {
                         show_task_prefs(ui, app, pal);
                     }
+                    PrefsTab::AppHotkeys => {
+                        show_app_hotkeys_prefs(ui, app, pal);
+                    }
+                    PrefsTab::FileTypes => {
+                        show_file_types_prefs(ui, app, pal);
+                    }
                 });
 
             ui.separator();
@@ -83,7 +91,9 @@ pub fn show_preferences_dialog(ctx: &egui::Context, app: &mut ThumbCraftApp, pal
                     app.settings.thumb_cache_dim = app.settings.thumb_cache_dim.clamp(64, 320);
                     app.gs_version = ghostscript::detect_version(&app.settings.ghostscript.gs_path);
                     app.settings.save();
-                    trigger_rescan = true;
+                    if matches!(app.prefs_tab, PrefsTab::Ghostscript | PrefsTab::Thumbnails) {
+                        trigger_rescan = true;
+                    }
                 }
                 if ui.button("Reset Defaults").clicked() {
                     app.settings = crate::config::AppSettings::default();
@@ -630,6 +640,445 @@ fn show_task_prefs(ui: &mut Ui, app: &mut ThumbCraftApp, pal: &ThemePalette) {
             .size(10.5)
             .color(pal.text_muted),
     );
+}
+
+fn show_app_hotkeys_prefs(ui: &mut Ui, app: &mut ThumbCraftApp, pal: &ThemePalette) {
+    ui.label(RichText::new("External Application Hotkeys (Alt+0 – Alt+9)").strong());
+    ui.label(
+        RichText::new(
+            "Assign external editors or viewers to Alt+0 through Alt+9. Press the hotkey in the file viewer or lightbox (or use Right-Click → Open With) to launch the selected file(s) in that application.",
+        )
+        .size(11.0)
+        .color(pal.text_muted),
+    );
+    ui.add_space(8.0);
+
+    let mut changed = false;
+    egui::Grid::new("app_hotkeys_prefs_grid")
+        .num_columns(6)
+        .spacing([8.0, 6.0])
+        .striped(true)
+        .show(ui, |ui| {
+            ui.label(RichText::new("Hotkey").strong().size(11.0));
+            ui.label(RichText::new("Label").strong().size(11.0));
+            ui.label(RichText::new("Executable Path").strong().size(11.0));
+            ui.label("");
+            ui.label(RichText::new("Args (optional)").strong().size(11.0))
+                .on_hover_text(
+                    "Optional CLI flags. Leave empty to append selected file path(s), or use {file} to specify where each path goes.",
+                );
+            ui.label("");
+            ui.end_row();
+
+            for (slot, entry) in app.settings.app_hotkeys.iter_mut().enumerate() {
+                ui.label(
+                    RichText::new(format!("Alt+{slot}"))
+                        .strong()
+                        .color(if entry.is_configured() {
+                            pal.accent
+                        } else {
+                            pal.text_muted
+                        }),
+                );
+
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut entry.name)
+                            .desired_width(105.0)
+                            .hint_text("App name..."),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut entry.exe_path)
+                            .desired_width(230.0)
+                            .hint_text("Path to executable (.exe)..."),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+
+                if ui.button("Browse...").clicked() {
+                    if let Some(p) = rfd::FileDialog::new()
+                        .add_filter("Applications", &["exe", "bat", "cmd", "com", "lnk"])
+                        .pick_file()
+                    {
+                        if entry.name.trim().is_empty() {
+                            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                                entry.name = stem.to_string();
+                            }
+                        }
+                        entry.exe_path = p.to_string_lossy().to_string();
+                        changed = true;
+                    }
+                }
+
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut entry.args)
+                            .desired_width(95.0)
+                            .hint_text("{file}"),
+                    )
+                    .on_hover_text(
+                        "Optional flags. Leave blank to pass selected file(s) directly, or include {file} to control placement.",
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+
+                let has_any = !entry.name.is_empty()
+                    || !entry.exe_path.is_empty()
+                    || !entry.args.is_empty();
+                if ui
+                    .add_enabled(has_any, egui::Button::new("Clear"))
+                    .clicked()
+                {
+                    entry.name.clear();
+                    entry.exe_path.clear();
+                    entry.args.clear();
+                    changed = true;
+                }
+
+                ui.end_row();
+            }
+        });
+
+    if changed {
+        app.settings.save();
+    }
+
+    ui.add_space(8.0);
+    ui.label(
+        RichText::new(
+            "Tip: Multi-selected files are passed together to the application (or launched per-file when {file} is specified in Args). Find Similar Images is now on Ctrl+Shift+S so Alt+0 is free for your own app.",
+        )
+        .size(10.5)
+        .color(pal.text_muted),
+    );
+}
+
+fn show_file_types_prefs(ui: &mut Ui, app: &mut ThumbCraftApp, pal: &ThemePalette) {
+    use crate::config::{normalize_ext, FileTypeAssociation};
+
+    ui.label(RichText::new("Known File Types & Associated Programs").strong());
+    ui.label(
+        RichText::new(
+            "Configure which external program opens each file type on Double-Click / Open Externally (leave blank for Windows default), or add custom file types below.",
+        )
+        .size(11.0)
+        .color(pal.text_muted),
+    );
+    ui.add_space(6.0);
+
+    // 1. Add New File Type section
+    egui::Frame::group(ui.style())
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.label(RichText::new("Add New File Type").strong().size(11.5));
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Ext:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.ft_new_ext)
+                        .desired_width(68.0)
+                        .hint_text(".blend"),
+                );
+                ui.label("Description:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.ft_new_desc)
+                        .desired_width(135.0)
+                        .hint_text("Optional label..."),
+                );
+                ui.label("Program:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.ft_new_prog)
+                        .desired_width(175.0)
+                        .hint_text("Path to .exe..."),
+                );
+                if ui.button("Browse...").clicked() {
+                    if let Some(p) = rfd::FileDialog::new()
+                        .add_filter("Applications", &["exe", "bat", "cmd", "com", "lnk"])
+                        .pick_file()
+                    {
+                        app.ft_new_prog = p.to_string_lossy().to_string();
+                    }
+                }
+                ui.label("Args:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.ft_new_args)
+                        .desired_width(68.0)
+                        .hint_text("{file}"),
+                )
+                .on_hover_text("Optional CLI arguments (use {file} placeholder or leave blank)");
+
+                let norm = normalize_ext(&app.ft_new_ext);
+                if ui
+                    .add_enabled(!norm.is_empty(), egui::Button::new("+ Add Type"))
+                    .clicked()
+                {
+                    let is_builtin = crate::decoder::builtin_known_file_types()
+                        .iter()
+                        .any(|&(e, _, _)| e.eq_ignore_ascii_case(&norm));
+                    let desc = if app.ft_new_desc.trim().is_empty() {
+                        if is_builtin {
+                            String::new()
+                        } else {
+                            format!("{} File", norm.to_ascii_uppercase())
+                        }
+                    } else {
+                        app.ft_new_desc.trim().to_string()
+                    };
+                    app.settings.upsert_file_type(FileTypeAssociation {
+                        extension: norm.clone(),
+                        description: desc,
+                        program_path: app.ft_new_prog.trim().to_string(),
+                        args: app.ft_new_args.trim().to_string(),
+                        is_custom: !is_builtin,
+                    });
+                    app.settings.save();
+                    app.push_log(format!(
+                        "Saved file type association for .{}",
+                        norm.to_ascii_uppercase()
+                    ));
+                    app.ft_new_ext.clear();
+                    app.ft_new_desc.clear();
+                    app.ft_new_prog.clear();
+                    app.ft_new_args.clear();
+                }
+            });
+        });
+
+    ui.add_space(6.0);
+
+    // 2. Quick Filter Bar
+    let builtin_list = crate::decoder::builtin_known_file_types();
+    let custom_count = app
+        .settings
+        .file_type_associations
+        .iter()
+        .filter(|a| {
+            !builtin_list
+                .iter()
+                .any(|&(e, _, _)| e.eq_ignore_ascii_case(&a.extension))
+        })
+        .count();
+    let assigned_count = app
+        .settings
+        .file_type_associations
+        .iter()
+        .filter(|a| a.has_program())
+        .count();
+
+    ui.horizontal(|ui| {
+        ui.label("Filter:");
+        ui.add(
+            egui::TextEdit::singleline(&mut app.ft_filter)
+                .desired_width(180.0)
+                .hint_text("Extension, category, or app..."),
+        );
+        if !app.ft_filter.is_empty() && ui.small_button("×").clicked() {
+            app.ft_filter.clear();
+        }
+        ui.checkbox(&mut app.ft_only_assigned, "Only assigned programs");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                RichText::new(format!(
+                    "{} built-in • {} custom • {} assigned",
+                    builtin_list.len(),
+                    custom_count,
+                    assigned_count
+                ))
+                .size(10.5)
+                .color(pal.text_muted),
+            );
+        });
+    });
+
+    ui.add_space(4.0);
+
+    // Build unified display list: Custom user-added types first, then Built-in known file types
+    struct RowEntry {
+        ext: String,
+        category: String,
+        description: String,
+        is_custom: bool,
+        program_path: String,
+        args: String,
+    }
+
+    let mut rows: Vec<RowEntry> = Vec::with_capacity(builtin_list.len() + custom_count);
+    for a in &app.settings.file_type_associations {
+        let is_builtin = builtin_list
+            .iter()
+            .any(|&(e, _, _)| e.eq_ignore_ascii_case(&a.extension));
+        if !is_builtin {
+            rows.push(RowEntry {
+                ext: a.extension.clone(),
+                category: "Custom".to_string(),
+                description: if a.description.is_empty() {
+                    format!("{} File", a.extension.to_ascii_uppercase())
+                } else {
+                    a.description.clone()
+                },
+                is_custom: true,
+                program_path: a.program_path.clone(),
+                args: a.args.clone(),
+            });
+        }
+    }
+    for &(ext, cat, desc) in builtin_list {
+        let existing = app
+            .settings
+            .file_type_associations
+            .iter()
+            .find(|a| a.extension.eq_ignore_ascii_case(ext));
+        rows.push(RowEntry {
+            ext: ext.to_string(),
+            category: cat.to_string(),
+            description: desc.to_string(),
+            is_custom: false,
+            program_path: existing.map(|a| a.program_path.clone()).unwrap_or_default(),
+            args: existing.map(|a| a.args.clone()).unwrap_or_default(),
+        });
+    }
+
+    let filter_low = app.ft_filter.trim().trim_start_matches('.').to_ascii_lowercase();
+    let mut pending_upserts: Vec<FileTypeAssociation> = Vec::new();
+    let mut pending_removals: Vec<String> = Vec::new();
+
+    egui::Grid::new("known_file_types_grid")
+        .num_columns(6)
+        .spacing([6.0, 5.0])
+        .striped(true)
+        .show(ui, |ui| {
+            ui.label(RichText::new("Type").strong().size(11.0));
+            ui.label(RichText::new("Description").strong().size(11.0));
+            ui.label(RichText::new("Associated Program").strong().size(11.0));
+            ui.label("");
+            ui.label(RichText::new("Args").strong().size(11.0));
+            ui.label("");
+            ui.end_row();
+
+            for row in &mut rows {
+                if app.ft_only_assigned && row.program_path.trim().is_empty() {
+                    continue;
+                }
+                if !filter_low.is_empty() {
+                    let hit = row.ext.contains(&filter_low)
+                        || row.category.to_ascii_lowercase().contains(&filter_low)
+                        || row.description.to_ascii_lowercase().contains(&filter_low)
+                        || row.program_path.to_ascii_lowercase().contains(&filter_low);
+                    if !hit {
+                        continue;
+                    }
+                }
+
+                let ext_upper = row.ext.to_ascii_uppercase();
+                let badge_col = if row.is_custom {
+                    pal.star_gold
+                } else {
+                    pal.format_badge_color(&ext_upper)
+                };
+                ui.label(RichText::new(format!(".{ext_upper}")).strong().color(badge_col));
+
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("{} ({})", row.description, row.category))
+                            .size(11.0)
+                            .color(pal.text_muted),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(&row.description);
+
+                let mut row_changed = false;
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut row.program_path)
+                            .id_salt(("ft_prog", &row.ext))
+                            .desired_width(215.0)
+                            .hint_text("Windows Default"),
+                    )
+                    .changed()
+                {
+                    row_changed = true;
+                }
+
+                if ui.small_button("Browse...").clicked() {
+                    if let Some(p) = rfd::FileDialog::new()
+                        .add_filter("Applications", &["exe", "bat", "cmd", "com", "lnk"])
+                        .pick_file()
+                    {
+                        row.program_path = p.to_string_lossy().to_string();
+                        row_changed = true;
+                    }
+                }
+
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut row.args)
+                            .id_salt(("ft_args", &row.ext))
+                            .desired_width(68.0)
+                            .hint_text("{file}"),
+                    )
+                    .on_hover_text("Optional CLI args ({file} placeholder)")
+                    .changed()
+                {
+                    row_changed = true;
+                }
+
+                if row.is_custom {
+                    if ui.small_button("Remove").clicked() {
+                        pending_removals.push(row.ext.clone());
+                    }
+                } else {
+                    let has_override =
+                        !row.program_path.trim().is_empty() || !row.args.trim().is_empty();
+                    if ui
+                        .add_enabled(has_override, egui::Button::new("Reset").small())
+                        .on_hover_text("Reset back to Windows default association")
+                        .clicked()
+                    {
+                        pending_removals.push(row.ext.clone());
+                    }
+                }
+
+                if row_changed {
+                    if !row.is_custom
+                        && row.program_path.trim().is_empty()
+                        && row.args.trim().is_empty()
+                    {
+                        pending_removals.push(row.ext.clone());
+                    } else {
+                        pending_upserts.push(FileTypeAssociation {
+                            extension: row.ext.clone(),
+                            description: row.description.clone(),
+                            program_path: row.program_path.clone(),
+                            args: row.args.clone(),
+                            is_custom: row.is_custom,
+                        });
+                    }
+                }
+
+                ui.end_row();
+            }
+        });
+
+    if !pending_upserts.is_empty() || !pending_removals.is_empty() {
+        for ext in pending_removals {
+            app.settings.remove_file_type_entry(&ext);
+        }
+        for entry in pending_upserts {
+            app.settings.upsert_file_type(entry);
+        }
+        app.settings.save();
+    }
 }
 
 /// Find Similar Images dialog

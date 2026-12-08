@@ -318,12 +318,93 @@ impl Default for UiLayoutConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppHotkeyEntry {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub exe_path: String,
+    /// Optional CLI arguments (use `{file}` placeholder, or leave blank to append selected file path(s))
+    #[serde(default)]
+    pub args: String,
+}
+
+impl AppHotkeyEntry {
+    pub fn is_configured(&self) -> bool {
+        !self.exe_path.trim().is_empty()
+    }
+
+    pub fn display_name(&self) -> String {
+        let trimmed = self.name.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+        std::path::Path::new(self.exe_path.trim())
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Application")
+            .to_string()
+    }
+}
+
+fn default_app_hotkeys() -> [AppHotkeyEntry; 10] {
+    std::array::from_fn(|_| AppHotkeyEntry::default())
+}
+
+pub fn default_details_thumb_size() -> f32 {
+    32.0
+}
+
+/// Normalizes a file extension input (e.g. `".PSD"`, `"*.blend"`, `" cdr "`) to clean lowercase (`"psd"`).
+pub fn normalize_ext(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches('*')
+        .trim_start_matches('.')
+        .trim()
+        .to_ascii_lowercase()
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileTypeAssociation {
+    /// Lowercase file extension without leading dot (e.g. `"cdr"`, `"psd"`, `"blend"`)
+    pub extension: String,
+    /// Optional human-readable description (e.g. `"Blender 3D Project"`)
+    #[serde(default)]
+    pub description: String,
+    /// Associated external program path (empty = Windows default shell association)
+    #[serde(default)]
+    pub program_path: String,
+    /// Optional CLI arguments (supports `{file}` placeholder, or blank to append file path(s))
+    #[serde(default)]
+    pub args: String,
+    /// `true` if added by the user; `false` for built-in known file types
+    #[serde(default)]
+    pub is_custom: bool,
+}
+
+impl FileTypeAssociation {
+    pub fn has_program(&self) -> bool {
+        !self.program_path.trim().is_empty()
+    }
+
+    pub fn program_display_name(&self) -> String {
+        std::path::Path::new(self.program_path.trim().trim_matches('"'))
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Application")
+            .to_string()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub theme: AppTheme,
     pub layout: UiLayoutConfig,
     pub view_mode: ViewMode,
     pub thumb_size: f32,
+    #[serde(default = "default_details_thumb_size")]
+    pub details_thumb_size: f32,
     pub sort_field: SortField,
     pub sort_descending: bool,
     pub captions: CaptionOptions,
@@ -353,6 +434,10 @@ pub struct AppSettings {
     pub cpu_worker_threads: usize,
     #[serde(default = "default_true")]
     pub auto_scan: bool,
+    #[serde(default = "default_app_hotkeys")]
+    pub app_hotkeys: [AppHotkeyEntry; 10],
+    #[serde(default)]
+    pub file_type_associations: Vec<FileTypeAssociation>,
 }
 
 impl Default for AppSettings {
@@ -362,6 +447,7 @@ impl Default for AppSettings {
             layout: UiLayoutConfig::default(),
             view_mode: ViewMode::Thumbnails,
             thumb_size: 120.0,
+            details_thumb_size: default_details_thumb_size(),
             sort_field: SortField::Name,
             sort_descending: false,
             captions: CaptionOptions::default(),
@@ -380,6 +466,8 @@ impl Default for AppSettings {
             use_gpu_acceleration: true,
             cpu_worker_threads: 0,
             auto_scan: true,
+            app_hotkeys: default_app_hotkeys(),
+            file_type_associations: Vec::new(),
         }
     }
 }
@@ -463,5 +551,123 @@ impl AppSettings {
         if let Ok(json) = serde_json::to_string_pretty(self) {
             let _ = std::fs::write(path, json);
         }
+    }
+
+    /// Returns the configured external program association for `ext` (case-insensitive), if any.
+    pub fn find_file_type_program(&self, ext: &str) -> Option<&FileTypeAssociation> {
+        let norm = normalize_ext(ext);
+        if norm.is_empty() {
+            return None;
+        }
+        self.file_type_associations
+            .iter()
+            .find(|a| a.extension.eq_ignore_ascii_case(&norm) && a.has_program())
+    }
+
+    /// Inserts or updates a file type association entry (normalized lowercase extension).
+    pub fn upsert_file_type(&mut self, mut entry: FileTypeAssociation) {
+        entry.extension = normalize_ext(&entry.extension);
+        if entry.extension.is_empty() {
+            return;
+        }
+        if let Some(existing) = self
+            .file_type_associations
+            .iter_mut()
+            .find(|a| a.extension.eq_ignore_ascii_case(&entry.extension))
+        {
+            if !entry.description.trim().is_empty() {
+                existing.description = entry.description;
+            }
+            existing.program_path = entry.program_path;
+            existing.args = entry.args;
+            if entry.is_custom {
+                existing.is_custom = true;
+            }
+        } else {
+            self.file_type_associations.push(entry);
+            self.file_type_associations
+                .sort_by(|a, b| a.extension.cmp(&b.extension));
+        }
+    }
+
+    /// Removes a custom file type entry (or clears the program override for a built-in extension).
+    pub fn remove_file_type_entry(&mut self, ext: &str) {
+        let norm = normalize_ext(ext);
+        self.file_type_associations
+            .retain(|a| !a.extension.eq_ignore_ascii_case(&norm));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_hotkeys_roundtrip_and_default_fallback() {
+        let mut settings = AppSettings::default();
+        assert_eq!(settings.app_hotkeys.len(), 10);
+        assert!(!settings.app_hotkeys[1].is_configured());
+
+        settings.app_hotkeys[1] = AppHotkeyEntry {
+            name: "Photoshop".to_string(),
+            exe_path: r"C:\Program Files\Adobe\Photoshop.exe".to_string(),
+            args: String::new(),
+        };
+        settings.app_hotkeys[2] = AppHotkeyEntry {
+            name: String::new(),
+            exe_path: r"C:\Tools\IrfanView\i_view64.exe".to_string(),
+            args: "{file}".to_string(),
+        };
+
+        assert!(settings.app_hotkeys[1].is_configured());
+        assert_eq!(settings.app_hotkeys[1].display_name(), "Photoshop");
+        assert_eq!(settings.app_hotkeys[2].display_name(), "i_view64");
+
+        let json = serde_json::to_string(&settings).unwrap();
+        let decoded: AppSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.app_hotkeys[1], settings.app_hotkeys[1]);
+        assert_eq!(decoded.app_hotkeys[2], settings.app_hotkeys[2]);
+
+        // Verify legacy settings JSON without `app_hotkeys` loads cleanly with 10 empty slots
+        let mut val: serde_json::Value = serde_json::from_str(&json).unwrap();
+        val.as_object_mut().unwrap().remove("app_hotkeys");
+        let legacy_decoded: AppSettings = serde_json::from_value(val).unwrap();
+        assert_eq!(legacy_decoded.app_hotkeys.len(), 10);
+        assert!(legacy_decoded.app_hotkeys.iter().all(|e| !e.is_configured()));
+        assert!((legacy_decoded.details_thumb_size - 32.0).abs() < 0.01);
+        assert!(legacy_decoded.file_type_associations.is_empty());
+    }
+
+    #[test]
+    fn file_type_associations_normalize_lookup_and_roundtrip() {
+        assert_eq!(normalize_ext("  *.BLEND "), "blend");
+        assert_eq!(normalize_ext(".CDR"), "cdr");
+
+        let mut settings = AppSettings::default();
+        settings.upsert_file_type(FileTypeAssociation {
+            extension: ".CDR".to_string(),
+            description: "CorelDRAW".to_string(),
+            program_path: r"C:\Corel\CorelDRW.exe".to_string(),
+            args: String::new(),
+            is_custom: false,
+        });
+        settings.upsert_file_type(FileTypeAssociation {
+            extension: "*.afdesign".to_string(),
+            description: "Affinity Designer".to_string(),
+            program_path: r"C:\Affinity\Designer.exe".to_string(),
+            args: "--open {file}".to_string(),
+            is_custom: true,
+        });
+
+        let cdr = settings.find_file_type_program("cdr").expect("cdr assoc");
+        assert_eq!(cdr.program_display_name(), "CorelDRW");
+        let afd = settings
+            .find_file_type_program(".AFDESIGN")
+            .expect("afdesign assoc");
+        assert_eq!(afd.args, "--open {file}");
+        assert!(settings.find_file_type_program("png").is_none());
+
+        settings.remove_file_type_entry("afdesign");
+        assert!(settings.find_file_type_program("afdesign").is_none());
     }
 }

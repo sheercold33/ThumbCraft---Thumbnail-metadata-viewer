@@ -6,7 +6,10 @@ pub mod theme;
 pub mod thumb_pane;
 pub mod tree_pane;
 
-use crate::catalog::{BlobLoc, CatalogDb, CatalogStats, DuplicateGroup, PackHandle};
+use crate::catalog::{
+    parse_search_tokens, BlobLoc, CatalogDb, CatalogStats, DuplicateGroup, PackHandle, SearchToken,
+};
+use crate::clipboard::{self, ClipboardOp};
 use crate::config::{
     AppSettings, AppTheme, LayoutPreset, SearchScope, SortField, ViewMode, MAX_MD5_FILE_KB,
 };
@@ -54,12 +57,38 @@ pub enum TreeTab {
     Filters,
 }
 
+/// Timeout between consecutive keystrokes for type-ahead file jumping in the viewer (1000ms).
+pub const TYPEAHEAD_TIMEOUT: Duration = Duration::from_millis(1000);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrefsTab {
     Ghostscript,
     Layout,
     Thumbnails,
     Tasks,
+    AppHotkeys,
+    FileTypes,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarqueeMode {
+    Replace,
+    Add,
+    Remove,
+}
+
+#[derive(Debug, Clone)]
+pub struct MarqueeState {
+    /// Content-space origin relative to scroll viewport (`pointer - viewport.min + scroll_offset`)
+    pub anchor_content: egui::Pos2,
+    /// Content-space current cursor position
+    pub current_content: egui::Pos2,
+    pub mode: MarqueeMode,
+    pub base_selection: HashSet<usize>,
+    /// True once pointer moved beyond drag threshold (4px)
+    pub active: bool,
+    /// Optional auto-scroll offset to apply on the next frame while dragging near viewport edge
+    pub scroll_target: Option<f32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -261,6 +290,24 @@ pub struct ThumbCraftApp {
     pub internal_drag_hover_dir: Option<PathBuf>,
     pub scanned_folders: HashSet<String>,
 
+    // Type-ahead jump-to-file state (1000ms inter-keystroke timeout) & scroll sync
+    pub typeahead_buffer: String,
+    pub typeahead_last_at: Option<Instant>,
+    pub scroll_to_selected: bool,
+    pub last_thumb_scroll_offset: f32,
+
+    // Marquee box multi-select & clipboard cut tracking
+    pub marquee: Option<MarqueeState>,
+    pub cut_clipboard_paths: HashSet<PathBuf>,
+
+    // Known File Types preferences editor drafts
+    pub ft_filter: String,
+    pub ft_only_assigned: bool,
+    pub ft_new_ext: String,
+    pub ft_new_desc: String,
+    pub ft_new_prog: String,
+    pub ft_new_args: String,
+
     // Screenshot automation
     pub screenshot_target: Option<PathBuf>,
     pub frame_count: u32,
@@ -450,6 +497,18 @@ impl ThumbCraftApp {
             internal_drag_files: Vec::new(),
             internal_drag_hover_dir: None,
             scanned_folders: HashSet::new(),
+            typeahead_buffer: String::new(),
+            typeahead_last_at: None,
+            scroll_to_selected: false,
+            last_thumb_scroll_offset: 0.0,
+            marquee: None,
+            cut_clipboard_paths: HashSet::new(),
+            ft_filter: String::new(),
+            ft_only_assigned: false,
+            ft_new_ext: String::new(),
+            ft_new_desc: String::new(),
+            ft_new_prog: String::new(),
+            ft_new_args: String::new(),
             screenshot_target,
             frame_count: 0,
             screenshot_requested: false,
@@ -1227,6 +1286,21 @@ impl ThumbCraftApp {
     }
 
     pub fn open_path_externally(&mut self, path: &Path) {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if let Some(assoc) = self.settings.find_file_type_program(ext).cloned() {
+            let label = format!(
+                "{} (.{})",
+                assoc.program_display_name(),
+                assoc.extension.to_ascii_uppercase()
+            );
+            self.launch_program_for_paths(
+                &assoc.program_path,
+                &assoc.args,
+                &[path.to_path_buf()],
+                &label,
+            );
+            return;
+        }
         match open::that(path) {
             Ok(()) => {
                 self.push_log(format!(
@@ -1237,6 +1311,285 @@ impl ThumbCraftApp {
             Err(e) => {
                 self.push_log(format!("External open failed: {e}"));
             }
+        }
+    }
+
+    /// Launches an external executable with optional CLI arguments (supporting `{file}` placeholder
+    /// or appending all paths when `{file}` is omitted).
+    fn launch_program_for_paths(
+        &mut self,
+        exe_raw: &str,
+        args_raw: &str,
+        paths: &[PathBuf],
+        label: &str,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let exe = exe_raw.trim().trim_matches('"');
+        let arg_templates = split_cli_args(args_raw);
+        let has_placeholder = arg_templates.iter().any(|a| a.contains("{file}"));
+
+        if has_placeholder {
+            let mut ok_count = 0usize;
+            for p in paths {
+                let p_str = p.to_string_lossy();
+                let mut cmd = std::process::Command::new(exe);
+                for tok in &arg_templates {
+                    cmd.arg(tok.replace("{file}", &p_str));
+                }
+                match cmd.spawn() {
+                    Ok(_) => ok_count += 1,
+                    Err(e) => {
+                        self.push_log(format!("{label} failed to launch: {e}"));
+                        return;
+                    }
+                }
+            }
+            self.push_log(format!("Opened {ok_count} file(s) in {label}"));
+        } else {
+            let mut cmd = std::process::Command::new(exe);
+            for tok in &arg_templates {
+                cmd.arg(tok);
+            }
+            for p in paths {
+                cmd.arg(p);
+            }
+            match cmd.spawn() {
+                Ok(_) => {
+                    self.push_log(format!("Opened {} file(s) in {label}", paths.len()));
+                }
+                Err(e) => {
+                    self.push_log(format!("{label} failed to launch: {e}"));
+                }
+            }
+        }
+    }
+
+    /// Opens all currently selected file(s) using the customizable external application bound to
+    /// hotkey slot `0..=9` (`Alt+0`..`Alt+9`) configured in Preferences.
+    pub fn open_selected_with_hotkey(&mut self, slot: usize) {
+        let Some(entry) = self.settings.app_hotkeys.get(slot).cloned() else {
+            return;
+        };
+        if !entry.is_configured() {
+            self.push_log(format!(
+                "Alt+{slot} has no application assigned. Configure it in Preferences -> App Hotkeys."
+            ));
+            return;
+        }
+        let paths = self.selected_file_paths();
+        if paths.is_empty() {
+            self.push_log(format!(
+                "No file selected to open with {} (Alt+{slot}).",
+                entry.display_name()
+            ));
+            return;
+        }
+
+        let label = format!("{} (Alt+{slot})", entry.display_name());
+        self.launch_program_for_paths(&entry.exe_path, &entry.args, &paths, &label);
+    }
+
+    /// Copies the currently selected file(s) to the native Windows clipboard (`CF_HDROP` + Copy effect)
+    /// so they can be pasted both inside ThumbCraft and in Windows Explorer.
+    pub fn copy_selected_to_clipboard(&mut self) {
+        let paths = self.selected_file_paths();
+        if paths.is_empty() {
+            self.push_log("No file selected to copy.".to_string());
+            return;
+        }
+        match clipboard::set_clipboard_files(&paths, ClipboardOp::Copy) {
+            Ok(()) => {
+                self.cut_clipboard_paths.clear();
+                self.push_log(format!(
+                    "Copied {} file(s) to clipboard (ready to paste here or in Explorer).",
+                    paths.len()
+                ));
+            }
+            Err(e) => {
+                self.push_log(format!("Copy to clipboard failed: {e}"));
+            }
+        }
+    }
+
+    /// Cuts the currently selected file(s) to the native Windows clipboard (`CF_HDROP` + Move effect)
+    /// so pasting moves them either inside ThumbCraft or in Windows Explorer.
+    pub fn cut_selected_to_clipboard(&mut self) {
+        let paths = self.selected_file_paths();
+        if paths.is_empty() {
+            self.push_log("No file selected to cut.".to_string());
+            return;
+        }
+        match clipboard::set_clipboard_files(&paths, ClipboardOp::Cut) {
+            Ok(()) => {
+                self.cut_clipboard_paths = paths.iter().cloned().collect();
+                self.push_log(format!(
+                    "Cut {} file(s) to clipboard (ready to move on paste).",
+                    paths.len()
+                ));
+            }
+            Err(e) => {
+                self.push_log(format!("Cut to clipboard failed: {e}"));
+            }
+        }
+    }
+
+    /// Pastes files/folders from the native Windows clipboard (`CF_HDROP`) into the currently open
+    /// folder, supporting both Copy and Cut (Move) from ThumbCraft or Windows Explorer.
+    pub fn paste_from_clipboard(&mut self) {
+        let dest_dir = match &self.browse_source {
+            BrowseSource::Folder(dir) if dir.is_dir() => dir.clone(),
+            _ => {
+                self.push_log("Navigate to a folder before pasting files.".to_string());
+                return;
+            }
+        };
+        let Some(clip) = clipboard::get_clipboard_files() else {
+            self.push_log("Clipboard does not contain any files to paste.".to_string());
+            return;
+        };
+
+        let dest_key = crate::catalog::normalize_dir_key(&dest_dir);
+        let mut copied_count = 0usize;
+        let mut moved_file_pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut moved_dir_pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut skipped_same = 0usize;
+        let mut skipped_exists: Vec<String> = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
+
+        for src in &clip.paths {
+            if !src.exists() {
+                continue;
+            }
+            let Some(fname) = src.file_name() else {
+                continue;
+            };
+            let is_dir = src.is_dir();
+
+            match clip.op {
+                ClipboardOp::Copy => {
+                    let dst = clipboard::unique_copy_path(&dest_dir, fname, is_dir);
+                    if is_dir {
+                        // Prevent recursively copying a folder into itself
+                        let src_key = crate::catalog::normalize_dir_key(src);
+                        if dest_key == src_key || dest_key.starts_with(&format!("{src_key}\\")) {
+                            errors.push(format!(
+                                "{}: cannot copy a folder into itself",
+                                fname.to_string_lossy()
+                            ));
+                            continue;
+                        }
+                        match copy_dir_recursive(src, &dst) {
+                            Ok(_) => copied_count += 1,
+                            Err(e) => errors.push(format!("{}: {e}", fname.to_string_lossy())),
+                        }
+                    } else {
+                        match std::fs::copy(src, &dst) {
+                            Ok(_) => copied_count += 1,
+                            Err(e) => errors.push(format!("{}: {e}", fname.to_string_lossy())),
+                        }
+                    }
+                }
+                ClipboardOp::Cut => {
+                    if let Some(parent) = src.parent() {
+                        if crate::catalog::normalize_dir_key(parent) == dest_key {
+                            skipped_same += 1;
+                            continue;
+                        }
+                    }
+                    let dst = dest_dir.join(fname);
+                    if dst.exists() {
+                        skipped_exists.push(fname.to_string_lossy().to_string());
+                        continue;
+                    }
+                    if is_dir {
+                        let src_key = crate::catalog::normalize_dir_key(src);
+                        if dest_key == src_key || dest_key.starts_with(&format!("{src_key}\\")) {
+                            errors.push(format!(
+                                "{}: cannot move a folder into itself",
+                                fname.to_string_lossy()
+                            ));
+                            continue;
+                        }
+                        let res = std::fs::rename(src, &dst).or_else(|_| {
+                            copy_dir_recursive(src, &dst)?;
+                            std::fs::remove_dir_all(src)
+                        });
+                        match res {
+                            Ok(()) => moved_dir_pairs.push((src.clone(), dst)),
+                            Err(e) => errors.push(format!("{}: {e}", fname.to_string_lossy())),
+                        }
+                    } else {
+                        let res = std::fs::rename(src, &dst).or_else(|_| {
+                            std::fs::copy(src, &dst)?;
+                            std::fs::remove_file(src)
+                        });
+                        match res {
+                            Ok(()) => moved_file_pairs.push((src.clone(), dst)),
+                            Err(e) => errors.push(format!("{}: {e}", fname.to_string_lossy())),
+                        }
+                    }
+                }
+            }
+        }
+
+        let moved_total = moved_file_pairs.len() + moved_dir_pairs.len();
+        if !moved_file_pairs.is_empty() || !moved_dir_pairs.is_empty() {
+            if let Ok(mut db) = self.db.lock() {
+                if !moved_file_pairs.is_empty() {
+                    let _ = db.rename_paths(&moved_file_pairs);
+                }
+                for (old_d, new_d) in &moved_dir_pairs {
+                    let _ = db.rename_folder_tree(old_d, new_d);
+                }
+            }
+            clipboard::clear_clipboard();
+            self.cut_clipboard_paths.clear();
+        }
+
+        if copied_count > 0 || moved_total > 0 {
+            self.invalidate_dir_tree_cache(Some(&dest_dir));
+            if copied_count > 0 {
+                self.push_log(format!(
+                    "Pasted (copied) {copied_count} item(s) into {}",
+                    dest_dir.display()
+                ));
+            }
+            if moved_total > 0 {
+                self.push_log(format!(
+                    "Pasted (moved) {moved_total} item(s) into {}",
+                    dest_dir.display()
+                ));
+            }
+            self.refresh_catalog_lists();
+            self.reload_current_source(false);
+        } else if skipped_same > 0 && skipped_exists.is_empty() && errors.is_empty() {
+            self.push_log("Item(s) are already in this folder.".to_string());
+        }
+
+        if !skipped_exists.is_empty() {
+            self.push_log(format!(
+                "Skipped {} existing item(s): {}",
+                skipped_exists.len(),
+                skipped_exists.join(", ")
+            ));
+        }
+        for err in errors {
+            self.push_log(format!("Paste failed ({err})"));
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selected_indices.clear();
+        self.selected_index = None;
+    }
+
+    pub fn open_file_types_prefs(&mut self, filter_ext: Option<&str>) {
+        self.show_preferences = true;
+        self.prefs_tab = PrefsTab::FileTypes;
+        if let Some(ext) = filter_ext {
+            self.ft_filter = crate::config::normalize_ext(ext);
         }
     }
 
@@ -2023,6 +2376,10 @@ impl ThumbCraftApp {
         self.active_filter = ImageFilter::None;
         self.preview_generation = self.preview_generation.wrapping_add(1);
         self.pending_tex_decodes.clear();
+        self.typeahead_buffer.clear();
+        self.typeahead_last_at = None;
+        self.scroll_to_selected = false;
+        self.marquee = None;
         self.bump_items_structural_revision();
 
         self.generation += 1;
@@ -2122,6 +2479,83 @@ impl ThumbCraftApp {
             .unwrap_or(0);
         let next_pos = (cur_pos as isize + delta).rem_euclid(visible.len() as isize) as usize;
         self.select_item(visible[next_pos]);
+        self.scroll_to_selected = true;
+    }
+
+    /// Processes typed characters in the file viewer to jump to the matching filename prefix,
+    /// refining the prefix on consecutive keystrokes within `TYPEAHEAD_TIMEOUT` (1000ms).
+    pub fn handle_typeahead_text(&mut self, incoming: &str, ctx: &egui::Context) {
+        let now = Instant::now();
+        let expired = self
+            .typeahead_last_at
+            .map(|t| now.duration_since(t) >= TYPEAHEAD_TIMEOUT)
+            .unwrap_or(true);
+        if expired {
+            self.typeahead_buffer.clear();
+        }
+
+        let cleaned: String = incoming
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect();
+        if cleaned.is_empty() {
+            return;
+        }
+        // Ignore leading space when starting a fresh jump sequence
+        if self.typeahead_buffer.is_empty() && cleaned.trim().is_empty() {
+            return;
+        }
+
+        let visible = self.ensure_visible_indices_cached().to_vec();
+        if visible.is_empty() {
+            return;
+        }
+        let cur_pos = self
+            .selected_index
+            .and_then(|sel| visible.iter().position(|&v| v == sel));
+        let names: Vec<&str> = visible
+            .iter()
+            .map(|&idx| self.items[idx].file_name.as_str())
+            .collect();
+
+        let (next_buf, target_pos) =
+            find_typeahead_target(&names, cur_pos, &self.typeahead_buffer, &cleaned);
+        self.typeahead_buffer = next_buf;
+        self.typeahead_last_at = Some(now);
+        if let Some(pos) = target_pos {
+            let item_idx = visible[pos];
+            if self.selected_index != Some(item_idx) || self.selected_indices.len() != 1 {
+                self.select_item(item_idx);
+            }
+            self.scroll_to_selected = true;
+        }
+        ctx.request_repaint();
+    }
+
+    /// Removes the last character from an active type-ahead jump prefix and re-matches.
+    pub fn handle_typeahead_backspace(&mut self, ctx: &egui::Context) {
+        if self.typeahead_buffer.is_empty() {
+            return;
+        }
+        self.typeahead_buffer.pop();
+        if self.typeahead_buffer.is_empty() {
+            self.typeahead_last_at = None;
+            ctx.request_repaint();
+            return;
+        }
+        self.typeahead_last_at = Some(Instant::now());
+        let visible = self.ensure_visible_indices_cached().to_vec();
+        if !visible.is_empty() {
+            let prefix = self.typeahead_buffer.to_ascii_lowercase();
+            if let Some(&item_idx) = visible
+                .iter()
+                .find(|&&idx| self.items[idx].file_name.to_ascii_lowercase().starts_with(&prefix))
+            {
+                self.select_item(item_idx);
+                self.scroll_to_selected = true;
+            }
+        }
+        ctx.request_repaint();
     }
 
     pub fn selected_item(&self) -> Option<&MediaItem> {
@@ -2262,11 +2696,11 @@ impl ThumbCraftApp {
     }
 
     pub fn filtered_sorted_indices(&self) -> Vec<usize> {
-        let q = match &self.browse_source {
+        let search_tokens: Vec<SearchToken> = match &self.browse_source {
             BrowseSource::Search(sq) if sq.trim().eq_ignore_ascii_case(self.search_query.trim()) => {
-                String::new()
+                Vec::new()
             }
-            _ => self.search_query.trim().to_ascii_lowercase(),
+            _ => parse_search_tokens(&self.search_query),
         };
         let mut indices: Vec<usize> = self
             .items
@@ -2297,22 +2731,7 @@ impl ThumbCraftApp {
                     _ => true,
                 }
             })
-            .filter(|(_, it)| {
-                if q.is_empty() {
-                    return true;
-                }
-                it.file_name.to_ascii_lowercase().contains(&q)
-                    || it.filetype.to_ascii_lowercase().contains(&q)
-                    || it.annotation.to_ascii_lowercase().contains(&q)
-                    || it
-                        .keywords
-                        .iter()
-                        .any(|k| k.to_ascii_lowercase().contains(&q))
-                    || it
-                        .metadata
-                        .values()
-                        .any(|v| v.to_ascii_lowercase().contains(&q))
-            })
+            .filter(|(_, it)| item_matches_search_tokens(it, &search_tokens))
             .map(|(i, _)| i)
             .collect();
 
@@ -3294,6 +3713,21 @@ impl eframe::App for ThumbCraftApp {
         self.poll_thumb_decodes(ctx);
         self.poll_folder_watcher(ctx);
 
+        // Expire active type-ahead jump prefix after 1000ms of inactivity
+        if !self.typeahead_buffer.is_empty() {
+            if let Some(last) = self.typeahead_last_at {
+                let elapsed = last.elapsed();
+                if elapsed >= TYPEAHEAD_TIMEOUT {
+                    self.typeahead_buffer.clear();
+                    self.typeahead_last_at = None;
+                } else {
+                    ctx.request_repaint_after(TYPEAHEAD_TIMEOUT - elapsed);
+                }
+            } else {
+                self.typeahead_buffer.clear();
+            }
+        }
+
         // 1. TOP MENU BAR
         egui::TopBottomPanel::top("menu_bar_panel")
             .exact_height(26.0)
@@ -3348,7 +3782,10 @@ impl eframe::App for ThumbCraftApp {
                             ui.close_menu();
                         }
                         ui.separator();
-                        if ui.button("Find Similar Images... (Alt+0)").clicked() {
+                        if ui
+                            .button("Find Similar Images... (Ctrl+Shift+S)")
+                            .clicked()
+                        {
                             if let Some(item) = self.selected_item().cloned() {
                                 self.open_similar_dialog(item.full_path);
                             }
@@ -3489,6 +3926,15 @@ impl eframe::App for ThumbCraftApp {
                             self.prefs_tab = PrefsTab::Tasks;
                             ui.close_menu();
                         }
+                        if ui.button("External App Hotkeys (Alt+0..Alt+9)...").clicked() {
+                            self.show_preferences = true;
+                            self.prefs_tab = PrefsTab::AppHotkeys;
+                            ui.close_menu();
+                        }
+                        if ui.button("Known File Types & Associations...").clicked() {
+                            self.open_file_types_prefs(None);
+                            ui.close_menu();
+                        }
                         ui.separator();
                         if ui.button("Re-render Folder with Ghostscript").clicked() {
                             self.reload_current_source(true);
@@ -3542,7 +3988,7 @@ impl eframe::App for ThumbCraftApp {
                         if ui
                             .button("Similar")
                             .on_hover_text(
-                                "Find visually similar images (Entire DB / Current Tree / Current Folder, Alt+0)",
+                                "Find visually similar images (Entire DB / Current Tree / Current Folder, Ctrl+Shift+S)",
                             )
                             .clicked()
                         {
@@ -3599,11 +4045,15 @@ impl eframe::App for ThumbCraftApp {
                             }
                         }
 
-                        let search_edit = ui.add(
-                            egui::TextEdit::singleline(&mut self.search_query)
-                                .desired_width(165.0)
-                                .hint_text("Search (Enter = Full DB)..."),
-                        );
+                        let search_edit = ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.search_query)
+                                    .desired_width(175.0)
+                                    .hint_text("Keywords or \"exact phrase\"..."),
+                            )
+                            .on_hover_text(
+                                "Each word matches independently as a keyword (AND). Wrap words in \"quotes\" for exact verbatim phrases, or prefix with - to exclude. Press Enter for full DB search.",
+                            );
                         let trigger_db_search = (search_edit.lost_focus()
                             && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                             || ui
@@ -3676,6 +4126,15 @@ impl eframe::App for ThumbCraftApp {
                                 .size(11.0)
                                 .color(st_txt),
                         );
+                        if !self.typeahead_buffer.is_empty() {
+                            ui.separator();
+                            ui.label(
+                                RichText::new(format!("Jump: \"{}\"", self.typeahead_buffer))
+                                    .strong()
+                                    .size(11.0)
+                                    .color(pal.star_gold),
+                            );
+                        }
                         ui.separator();
                         let sel_cnt = self.selected_indices.len();
                         if sel_cnt > 1 {
@@ -3818,8 +4277,65 @@ impl eframe::App for ThumbCraftApp {
             || self.folder_rename_target.is_some()
             || self.folder_delete_target.is_some()
             || self.similar_dialog_target.is_some();
-        if !ctx.wants_keyboard_input() && !modal_open {
-            if ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::F3))
+        if !ctx.wants_keyboard_input() && !modal_open && !self.show_preferences {
+            const ALT_DIGIT_KEYS: [(egui::Key, usize); 10] = [
+                (egui::Key::Num0, 0),
+                (egui::Key::Num1, 1),
+                (egui::Key::Num2, 2),
+                (egui::Key::Num3, 3),
+                (egui::Key::Num4, 4),
+                (egui::Key::Num5, 5),
+                (egui::Key::Num6, 6),
+                (egui::Key::Num7, 7),
+                (egui::Key::Num8, 8),
+                (egui::Key::Num9, 9),
+            ];
+            let alt_hotkey_slot = ctx.input(|i| {
+                if i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.shift {
+                    ALT_DIGIT_KEYS
+                        .iter()
+                        .find_map(|&(k, slot)| i.key_pressed(k).then_some(slot))
+                } else {
+                    None
+                }
+            });
+
+            let (did_copy, did_cut, did_paste) = ctx.input(|i| {
+                let mut cp = false;
+                let mut ct = false;
+                let mut ps = false;
+                for ev in &i.events {
+                    match ev {
+                        egui::Event::Copy => cp = true,
+                        egui::Event::Cut => ct = true,
+                        egui::Event::Paste(_) => ps = true,
+                        _ => {}
+                    }
+                }
+                if i.modifiers.ctrl && !i.modifiers.shift && !i.modifiers.alt {
+                    if i.key_pressed(egui::Key::C) {
+                        cp = true;
+                    }
+                    if i.key_pressed(egui::Key::X) {
+                        ct = true;
+                    }
+                    if i.key_pressed(egui::Key::V) {
+                        ps = true;
+                    }
+                }
+                (cp, ct, ps)
+            });
+
+            if let Some(slot) = alt_hotkey_slot {
+                self.open_selected_with_hotkey(slot);
+            } else if did_copy {
+                self.copy_selected_to_clipboard();
+            } else if did_cut {
+                self.cut_selected_to_clipboard();
+            } else if did_paste {
+                self.paste_from_clipboard();
+            } else if ctx
+                .input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::F3))
             {
                 self.start_folder_scan(self.last_folder_context.clone(), true, false);
             } else if ctx
@@ -3835,17 +4351,28 @@ impl eframe::App for ThumbCraftApp {
                 self.rebuild_selected_thumbnails();
             } else if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::A)) {
                 self.select_all_visible();
-            } else if ctx.input(|i| i.modifiers.alt && i.key_pressed(egui::Key::Num0)) {
+            } else if ctx.input(|i| {
+                i.modifiers.ctrl
+                    && i.modifiers.shift
+                    && !i.modifiers.alt
+                    && i.key_pressed(egui::Key::S)
+            }) {
                 if let Some(item) = self.selected_item().cloned() {
                     self.open_similar_dialog(item.full_path);
                 }
             } else if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter)) {
                 self.open_lightbox();
+            } else if ctx.input(|i| {
+                i.modifiers.shift
+                    && !i.modifiers.ctrl
+                    && !i.modifiers.alt
+                    && i.key_pressed(egui::Key::Enter)
+            }) {
+                self.open_selected_externally();
             } else if ctx.input(|i| i.modifiers.alt && i.key_pressed(egui::Key::Enter)) {
                 self.settings.layout.show_info_pane = true;
             } else if ctx.input(|i| i.modifiers.alt && i.key_pressed(egui::Key::Y)) {
-                self.show_preferences = true;
-                self.prefs_tab = PrefsTab::Ghostscript;
+                self.open_file_types_prefs(None);
             } else if ctx.input(|i| i.key_pressed(egui::Key::F2)) {
                 self.begin_rename_selected();
             } else if ctx.input(|i| {
@@ -3856,6 +4383,32 @@ impl eframe::App for ThumbCraftApp {
                         && i.key_pressed(egui::Key::D))
             }) {
                 self.begin_delete_selected();
+            } else if !self.show_lightbox {
+                // Type-ahead jump-to-file in the viewer (1000ms timeout between keystrokes)
+                let (typed_text, pressed_bs, pressed_esc) = ctx.input(|i| {
+                    if i.modifiers.ctrl || i.modifiers.alt || i.modifiers.command {
+                        return (String::new(), false, false);
+                    }
+                    let mut text = String::new();
+                    for ev in &i.events {
+                        if let egui::Event::Text(s) = ev {
+                            text.push_str(s);
+                        }
+                    }
+                    (
+                        text,
+                        i.key_pressed(egui::Key::Backspace),
+                        i.key_pressed(egui::Key::Escape),
+                    )
+                });
+                if pressed_esc && !self.typeahead_buffer.is_empty() {
+                    self.typeahead_buffer.clear();
+                    self.typeahead_last_at = None;
+                } else if pressed_bs && !self.typeahead_buffer.is_empty() {
+                    self.handle_typeahead_backspace(ctx);
+                } else if !typed_text.is_empty() {
+                    self.handle_typeahead_text(&typed_text, ctx);
+                }
             }
         }
         dialogs::show_preferences_dialog(ctx, self, &pal);
@@ -3966,6 +4519,175 @@ fn reveal_in_windows_explorer_native(path: &Path) -> bool {
         }
         ok
     }
+}
+
+/// Checks whether a `MediaItem` satisfies parsed search tokens:
+/// - Unquoted tokens are treated individually as AND keywords across filename, filetype,
+///   annotation, keywords, and metadata.
+/// - `"quoted phrases"` require an exact verbatim substring inside a single field.
+/// - `-word` / `-"phrase"` excludes matching items.
+pub fn item_matches_search_tokens(item: &MediaItem, tokens: &[SearchToken]) -> bool {
+    let meta_vals: Vec<&str> = item.metadata.values().map(String::as_str).collect();
+    fields_match_search_tokens(
+        &item.file_name,
+        &item.filetype,
+        &item.annotation,
+        &item.keywords,
+        &meta_vals,
+        tokens,
+    )
+}
+
+pub fn fields_match_search_tokens(
+    file_name: &str,
+    filetype: &str,
+    annotation: &str,
+    keywords: &[String],
+    metadata_values: &[&str],
+    tokens: &[SearchToken],
+) -> bool {
+    if tokens.is_empty() {
+        return true;
+    }
+    let name_low = file_name.to_ascii_lowercase();
+    let type_low = filetype.to_ascii_lowercase();
+    let annot_low = annotation.to_ascii_lowercase();
+    let kws_low: Vec<String> = keywords.iter().map(|k| k.to_ascii_lowercase()).collect();
+    let meta_low: Vec<String> = metadata_values
+        .iter()
+        .map(|v| v.to_ascii_lowercase())
+        .collect();
+
+    let matches_any_field = |needle: &str| -> bool {
+        name_low.contains(needle)
+            || type_low.contains(needle)
+            || annot_low.contains(needle)
+            || kws_low.iter().any(|k| k.contains(needle))
+            || meta_low.iter().any(|v| v.contains(needle))
+    };
+
+    for tok in tokens {
+        let needle = tok.text.to_ascii_lowercase();
+        let hit = matches_any_field(&needle);
+        if tok.negated {
+            if hit {
+                return false;
+            }
+        } else if !hit {
+            return false;
+        }
+    }
+    true
+}
+
+/// Computes the next type-ahead prefix buffer and target index in `names_in_order`.
+/// - Starting fresh (`prev_buffer` empty): jumps to the first file starting with `typed`
+///   searching forward from `current_pos + 1` (wrapping around), or index 0 if nothing is selected.
+/// - Refining within the 1000ms timeout (`prev_buffer` non-empty): extends the prefix and jumps
+///   to the matching file (staying on `current_pos` if it still matches).
+/// - Pressing the same single letter repeatedly when no filename starts with the doubled letter
+///   (e.g. pressing `b`, `b` when no `bb*` file exists) cycles to the next `b*` file.
+pub fn find_typeahead_target(
+    names_in_order: &[&str],
+    current_pos: Option<usize>,
+    prev_buffer: &str,
+    typed: &str,
+) -> (String, Option<usize>) {
+    let n = names_in_order.len();
+    let typed_low = typed.to_ascii_lowercase();
+    let prev_low = prev_buffer.to_ascii_lowercase();
+    let candidate = format!("{prev_low}{typed_low}");
+    if n == 0 || candidate.is_empty() {
+        return (candidate, None);
+    }
+
+    let find_from = |start: usize, prefix: &str| -> Option<usize> {
+        for step in 0..n {
+            let idx = (start + step) % n;
+            if names_in_order[idx].to_ascii_lowercase().starts_with(prefix) {
+                return Some(idx);
+            }
+        }
+        None
+    };
+
+    if prev_low.is_empty() {
+        let start = current_pos.map(|p| (p + 1) % n).unwrap_or(0);
+        return (candidate.clone(), find_from(start, &candidate));
+    }
+
+    // Keep current selection if it already satisfies the refined prefix
+    if let Some(cur) = current_pos {
+        if cur < n && names_in_order[cur].to_ascii_lowercase().starts_with(&candidate) {
+            return (candidate, Some(cur));
+        }
+    }
+
+    let search_start = current_pos.unwrap_or(0) % n;
+    if let Some(found) = find_from(search_start, &candidate) {
+        return (candidate, Some(found));
+    }
+
+    // Same single letter tapped again within 1000ms (e.g. 's', 's') with no "ss*" file -> cycle
+    if prev_low.chars().count() == 1 && prev_low == typed_low {
+        let start = current_pos.map(|p| (p + 1) % n).unwrap_or(0);
+        return (prev_low.clone(), find_from(start, &prev_low));
+    }
+
+    (candidate, None)
+}
+
+/// Applies marquee box selection (`Replace`, `Shift`=`Add`, `Alt`=`Remove`) over `base_selection`
+/// given the list of item indices currently intersecting the marquee rectangle.
+pub fn apply_marquee_selection(
+    base_selection: &HashSet<usize>,
+    intersecting: &[usize],
+    mode: MarqueeMode,
+) -> HashSet<usize> {
+    match mode {
+        MarqueeMode::Replace => intersecting.iter().copied().collect(),
+        MarqueeMode::Add => {
+            let mut out = base_selection.clone();
+            out.extend(intersecting.iter().copied());
+            out
+        }
+        MarqueeMode::Remove => {
+            let mut out = base_selection.clone();
+            for &idx in intersecting {
+                out.remove(&idx);
+            }
+            out
+        }
+    }
+}
+
+/// Splits optional external-app CLI arguments while preserving quoted strings and Windows backslashes.
+pub fn split_cli_args(raw: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut in_quote: Option<char> = None;
+
+    for ch in raw.chars() {
+        if let Some(q) = in_quote {
+            if ch == q {
+                in_quote = None;
+            } else {
+                cur.push(ch);
+            }
+        } else if ch == '"' || ch == '\'' {
+            in_quote = Some(ch);
+        } else if ch.is_whitespace() {
+            if !cur.is_empty() {
+                args.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        args.push(cur);
+    }
+    args
 }
 
 /// Returns the character length of the base filename before its final `.ext` dot,
@@ -4096,5 +4818,134 @@ mod tests {
             normalize_windows_explorer_path(fwd),
             r"C:\Users\Test User\pic.png"
         );
+    }
+
+    #[test]
+    fn search_handles_individual_words_and_quoted_verbatim_phrases() {
+        let kws = vec!["blue".to_string(), "logo".to_string(), "summer vibes".to_string()];
+        let meta = ["Canon EOS"];
+
+        // Unquoted words match independently in any order across fields
+        let t_words = parse_search_tokens("logo sunset blue");
+        assert!(fields_match_search_tokens(
+            "sunset_mountain.jpg",
+            "JPG",
+            "warm sky",
+            &kws,
+            &meta,
+            &t_words
+        ));
+
+        // Missing one unquoted keyword fails AND check
+        let t_missing = parse_search_tokens("logo winter");
+        assert!(!fields_match_search_tokens(
+            "sunset_mountain.jpg",
+            "JPG",
+            "warm sky",
+            &kws,
+            &meta,
+            &t_missing
+        ));
+
+        // Quoted phrase requires exact verbatim substring in a single field
+        let t_quoted_miss = parse_search_tokens("\"blue logo\"");
+        assert!(!fields_match_search_tokens(
+            "sunset_mountain.jpg",
+            "JPG",
+            "warm sky",
+            &kws,
+            &meta,
+            &t_quoted_miss
+        ));
+
+        let t_quoted_hit = parse_search_tokens("\"summer vibes\" jpg");
+        assert!(fields_match_search_tokens(
+            "sunset_mountain.jpg",
+            "JPG",
+            "warm sky",
+            &kws,
+            &meta,
+            &t_quoted_hit
+        ));
+
+        // Exclusion works for both single words and quoted phrases
+        let t_excl = parse_search_tokens("sunset -\"warm sky\"");
+        assert!(!fields_match_search_tokens(
+            "sunset_mountain.jpg",
+            "JPG",
+            "warm sky",
+            &kws,
+            &meta,
+            &t_excl
+        ));
+    }
+
+    #[test]
+    fn typeahead_jumps_refines_and_cycles_cleanly() {
+        let names = [
+            "alpha.png",
+            "apple.png",
+            "apricot.png",
+            "banana.png",
+            "berry.png",
+            "cherry.png",
+        ];
+
+        // Typing 'b' from alpha skips to banana
+        let (buf, pos) = find_typeahead_target(&names, Some(0), "", "b");
+        assert_eq!(buf, "b");
+        assert_eq!(pos, Some(3));
+
+        // Refining with 'e' within 1000ms skips to berry
+        let (buf, pos) = find_typeahead_target(&names, pos, &buf, "e");
+        assert_eq!(buf, "be");
+        assert_eq!(pos, Some(4));
+
+        // After timeout (prev_buffer cleared), typing 'a' wraps to alpha
+        let (buf, pos) = find_typeahead_target(&names, Some(4), "", "a");
+        assert_eq!(buf, "a");
+        assert_eq!(pos, Some(0));
+
+        // Refining "a" -> "ap" -> "apr" walks alpha -> apple -> apricot
+        let (buf, pos) = find_typeahead_target(&names, pos, &buf, "p");
+        assert_eq!(buf, "ap");
+        assert_eq!(pos, Some(1));
+        let (buf, pos) = find_typeahead_target(&names, pos, &buf, "r");
+        assert_eq!(buf, "apr");
+        assert_eq!(pos, Some(2));
+
+        // Pressing 'b' twice when no "bb*" file exists cycles banana -> berry -> banana
+        let (buf, pos) = find_typeahead_target(&names, Some(0), "", "b");
+        assert_eq!(pos, Some(3));
+        let (buf, pos) = find_typeahead_target(&names, pos, &buf, "b");
+        assert_eq!(buf, "b");
+        assert_eq!(pos, Some(4));
+        let (buf, pos) = find_typeahead_target(&names, pos, &buf, "b");
+        assert_eq!(buf, "b");
+        assert_eq!(pos, Some(3));
+    }
+
+    #[test]
+    fn split_cli_args_preserves_quotes_and_windows_paths() {
+        assert_eq!(
+            split_cli_args("--mode \"high quality\" -p C:\\Tools\\preset.cfg {file}"),
+            vec!["--mode", "high quality", "-p", r"C:\Tools\preset.cfg", "{file}"]
+        );
+        assert!(split_cli_args("   ").is_empty());
+    }
+
+    #[test]
+    fn marquee_selection_modes_replace_add_and_remove() {
+        let base: HashSet<usize> = [1, 2, 3].into_iter().collect();
+        let hits = [2, 3, 4];
+
+        let rep = apply_marquee_selection(&base, &hits, MarqueeMode::Replace);
+        assert_eq!(rep, [2, 3, 4].into_iter().collect());
+
+        let add = apply_marquee_selection(&base, &hits, MarqueeMode::Add);
+        assert_eq!(add, [1, 2, 3, 4].into_iter().collect());
+
+        let rem = apply_marquee_selection(&base, &hits, MarqueeMode::Remove);
+        assert_eq!(rem, [1].into_iter().collect());
     }
 }

@@ -80,6 +80,53 @@ pub fn format_category(ext_upper: &str) -> &'static str {
     }
 }
 
+/// Built-in known file types supported natively by ThumbCraft: `(extension, category, description)`.
+pub fn builtin_known_file_types() -> &'static [(&'static str, &'static str, &'static str)] {
+    &[
+        ("cdr", "CorelDRAW", "CorelDRAW Vector Drawing"),
+        ("cmx", "CorelDRAW", "Corel Presentation Exchange"),
+        ("ccx", "CorelDRAW", "Corel Clipart Exchange"),
+        ("pat", "CorelDRAW", "CorelDRAW Vector Pattern"),
+        ("cpt", "Corel PHOTO-PAINT", "Corel PHOTO-PAINT Image"),
+        ("psd", "Photoshop", "Adobe Photoshop Document"),
+        ("psb", "Photoshop", "Adobe Photoshop Big Document"),
+        ("pdf", "Ghostscript", "Portable Document Format"),
+        ("ai", "Ghostscript", "Adobe Illustrator Artwork"),
+        ("eps", "Ghostscript", "Encapsulated PostScript"),
+        ("epsi", "Ghostscript", "Encapsulated PostScript Interchange"),
+        ("epsf", "Ghostscript", "Encapsulated PostScript Format"),
+        ("ps", "Ghostscript", "PostScript Document"),
+        ("prn", "Ghostscript", "PostScript Print Output"),
+        ("avif", "Modern Raster", "AV1 Image File Format"),
+        ("webp", "Modern Raster", "WebP Image"),
+        ("jxl", "Modern Raster", "JPEG XL Image"),
+        ("svg", "Vector", "Scalable Vector Graphics"),
+        ("svgz", "Vector", "Compressed Scalable Vector Graphics"),
+        ("otf", "Font", "OpenType Font (CFF/CFF2)"),
+        ("ttf", "Font", "TrueType Font"),
+        ("png", "Common Raster", "Portable Network Graphics"),
+        ("jpg", "Common Raster", "JPEG Image"),
+        ("jpeg", "Common Raster", "JPEG Image"),
+        ("jpe", "Common Raster", "JPEG Image"),
+        ("gif", "GIF", "Graphics Interchange Format"),
+        ("bmp", "Common Raster", "Windows / OS/2 Bitmap"),
+        ("dib", "Common Raster", "Device Independent Bitmap"),
+        ("tif", "Common Raster", "Tagged Image File Format"),
+        ("tiff", "Common Raster", "Tagged Image File Format"),
+        ("ico", "Common Raster", "Windows Icon"),
+        ("cur", "Common Raster", "Windows Cursor"),
+        ("tga", "Common Raster", "Truevision TGA"),
+        ("pnm", "Common Raster", "Portable Anymap"),
+        ("ppm", "Common Raster", "Portable Pixmap"),
+        ("pgm", "Common Raster", "Portable Graymap"),
+        ("pbm", "Common Raster", "Portable Bitmap"),
+        ("qoi", "Common Raster", "Quite OK Image"),
+        ("dds", "Common Raster", "DirectDraw Surface Texture"),
+        ("hdr", "Common Raster", "Radiance RGBE HDR"),
+        ("exr", "Common Raster", "OpenEXR High Dynamic Range"),
+    ]
+}
+
 #[derive(Debug)]
 pub struct DecodedMedia {
     pub image: Option<DynamicImage>,
@@ -2530,5 +2577,20 @@ mod tests {
             assert_eq!((d320.width(), d320.height()), (205, 320));
             assert_eq!(d320.to_rgba8().get_pixel(5, 160)[3], 0, "transparency preserved");
         }
+    }
+
+    #[test]
+    fn builtin_known_file_types_covers_all_supported_extensions() {
+        let listed: std::collections::HashSet<&str> = builtin_known_file_types()
+            .iter()
+            .map(|&(ext, _, _)| ext)
+            .collect();
+        for &ext in SUPPORTED_EXTENSIONS {
+            assert!(
+                listed.contains(ext),
+                "SUPPORTED_EXTENSIONS entry '{ext}' missing from builtin_known_file_types()"
+            );
+        }
+        assert_eq!(listed.len(), SUPPORTED_EXTENSIONS.len());
     }
 }

@@ -19,9 +19,9 @@ A fast, native desktop media browser, thumbnail cataloger, and metadata manager 
   - **Fonts**: `.otf` (OpenType CFF/CFF2) and `.ttf` (TrueType) via `ttf-parser` + `tiny-skia` (anti-aliased specimen thumbnails, full typographic specimen sheets in Preview/Lightbox, automatic glyph-grid rendering for symbol/dingbat/non-Latin fonts, and OpenType metadata + keyword indexing).
   - **All Other File Types**: Displayed in the browser using native Windows Shell file icons without bloating the catalog database.
   - **Resilient Fallback Decoding**: Content-based magic-byte sniffing handles misnamed extensions (e.g., WebP saved as `.jpg`, PNG saved as `.webp`) and partial recovery for truncated GIF, PNG, and JPEG streams.
-- **Visual Similarity & Duplicate Finding** — Perceptual 64-bit dHash + luminance + color-grid similarity search (configurable threshold & color weight), **Sort by Similarity**, and capped MD5 exact-duplicate detection across Current Folder, Current Tree, or Entire Database.
+- **Visual Similarity & Duplicate Finding** — Perceptual 2D gradient (H+V dHash), contrast-normalized shape correlation, opponent Lab spatial & palette quantiles, and foreground chromaticity similarity search (configurable threshold & color weight), **Sort by Similarity** (OPTICS/Prim cluster ordering + 2-opt polish), and capped MD5 exact-duplicate detection across Current Folder, Current Tree, or Entire Database.
 - **Keywords & Metadata** — Reads and writes keywords to both the `.tcdb` catalog and embedded file metadata (XMP / EXIF / Windows Explorer `XPKeywords` / CDR metadata). Inspects Dimensions (with Megapixels), Subsampling, Estimated Quality, Bits Per Channel, and DPI.
-- **Workflow & Windows Integration** — Multi-file drag-and-drop (`CF_HDROP` via OLE `DoDragDrop`, including `Alt+Tab` handoff to other apps), multi-file Copy/Move to Folder, safe Rename (auto-selects stem and warns on extension change), instant delete (`Del` / `Ctrl+D`), live folder watcher, and an **Auto-Scan ON/OFF** toggle.
+- **Workflow & Windows Integration** — Native Windows `CF_HDROP` clipboard Copy/Cut/Paste (`Ctrl+C` / `Ctrl+X` / `Ctrl+V`, fully interoperable with Windows Explorer), empty-space right-click menu (Copy, Cut, Paste, Refresh, Remake Folder/Tree, Add to Favorites), marquee box multi-select (`Drag` to select, `Shift+Drag` to add, `Alt+Drag` to remove — including below Star Ratings in Thumbnails view and to the right of File Name in Details view), resizable Details view thumbnails, Known File Types & Associated Programs settings tab, word-by-word keyword search (`"quotes"` for verbatim phrases, `-word` to exclude), 1000ms type-ahead jump-to-file, customizable external application hotkeys (`Alt+0`–`Alt+9`), multi-file OLE drag-and-drop, safe Rename, instant delete (`Del` / `Ctrl+D`), live folder watcher, and an **Auto-Scan ON/OFF** toggle.
 
 ---
 
@@ -92,6 +92,8 @@ You can optionally pass a starting folder path on the command line:
 
 | Shortcut | Action |
 | --- | --- |
+| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy / Cut / Paste selected file(s) (interoperable with Windows Explorer) |
+| `Drag` / `Shift+Drag` / `Alt+Drag` | Marquee box multi-select (replace / add / remove) in empty space |
 | `Ctrl+Enter` | Open selected item in full-screen Lightbox viewer |
 | `Shift+Enter` / Double-Click | Open selected item in default external application |
 | `Alt+Enter` | Show File Info & Keywords pane |
@@ -100,6 +102,8 @@ You can optionally pass a starting folder path on the command line:
 | `Del` / `Ctrl+D` | Delete selected file(s) |
 | `Shift+Alt+F3` | Scan current folder |
 | `Ctrl+Shift+F3` | Scan current folder tree recursively |
-| `Alt+0` | Find Visually Similar Images |
+| `Alt+0` – `Alt+9` | Open selected file(s) in user-configured external application (Preferences → **App Hotkeys**) |
+| `Ctrl+Shift+S` | Find Visually Similar Images |
 | `Alt+Y` | Open Preferences |
+| Type letters in viewer | Type-ahead jump to matching filename prefix (1000ms timeout between keystrokes) |
 | `←` / `→` / `Esc` | Navigate / close Lightbox viewer |

@@ -1544,8 +1544,8 @@ impl CatalogDb {
 
     /// Global FTS5 trigram search across all cataloged thumbnails (filename, filetype, keywords,
     /// annotation, and folder path).
-    /// Supports multi-term AND (`sunset vector`), quoted phrases (`"floral badge"`), and exclusions
-    /// (`-draft`), with automatic fallback for short 1–2 char tokens.
+    /// Unquoted words are matched individually (AND across any field); `"quoted phrases"` require
+    /// an exact verbatim substring inside a single field; `-word` / `-"phrase"` excludes matches.
     pub fn search_catalog(
         &self,
         query: &str,
@@ -1559,30 +1559,60 @@ impl CatalogDb {
 
         let mut fts_pos: Vec<String> = Vec::new();
         let mut fts_neg: Vec<String> = Vec::new();
-        let mut short_pos: Vec<String> = Vec::new();
-        let mut short_neg: Vec<String> = Vec::new();
+        let mut short_pos: Vec<(bool, String)> = Vec::new();
+        let mut short_neg: Vec<(bool, String)> = Vec::new();
+        let mut quoted_pos: Vec<String> = Vec::new();
+        let mut quoted_neg: Vec<String> = Vec::new();
 
-        for (neg, term) in tokens {
-            if term.chars().count() >= 3 {
-                let escaped = term.replace('"', "\"\"");
-                if neg {
-                    fts_neg.push(format!("\"{escaped}\""));
+        for tok in tokens {
+            let low = tok.text.to_ascii_lowercase();
+            if tok.quoted {
+                if tok.negated {
+                    quoted_neg.push(low.clone());
+                } else {
+                    quoted_pos.push(low.clone());
+                }
+            }
+            if tok.text.chars().count() >= 3 {
+                let escaped = tok.text.replace('"', "\"\"");
+                if tok.negated {
+                    // Only push into FTS NOT when unquoted; quoted negations are checked per-field
+                    // so `-"blue logo"` doesn't falsely exclude two separate keywords `blue` and `logo`.
+                    if !tok.quoted {
+                        fts_neg.push(format!("\"{escaped}\""));
+                    }
                 } else {
                     fts_pos.push(format!("\"{escaped}\""));
                 }
+            } else if tok.negated {
+                short_neg.push((tok.quoted, low));
             } else {
-                let low = term.to_ascii_lowercase();
-                if neg {
-                    short_neg.push(low);
-                } else {
-                    short_pos.push(low);
-                }
+                short_pos.push((tok.quoted, low));
             }
         }
 
         let scope_prefix = scope.map(|(d, rec)| (normalize_dir_lower(d), rec));
         let max_rows = limit.max(1) as i64;
+        let need_verbatim_check = !quoted_pos.is_empty() || !quoted_neg.is_empty();
         let mut out = Vec::new();
+
+        let matches_verbatim_fields = |conn: &SqliteConn,
+                                       id_thumb: i64,
+                                       name: &str,
+                                       filetype: &str,
+                                       annotation: &str,
+                                       dir: &str|
+         -> bool {
+            let kws = Self::fetch_keywords_for_thumb(conn, id_thumb).unwrap_or_default();
+            let field_has = |needle: &str| -> bool {
+                name.to_ascii_lowercase().contains(needle)
+                    || filetype.to_ascii_lowercase().contains(needle)
+                    || annotation.to_ascii_lowercase().contains(needle)
+                    || dir.to_ascii_lowercase().contains(needle)
+                    || kws.iter().any(|k| k.to_ascii_lowercase().contains(needle))
+            };
+            quoted_pos.iter().all(|q| field_has(q)) && !quoted_neg.iter().any(|q| field_has(q))
+        };
 
         if !fts_pos.is_empty() {
             let mut match_expr = fts_pos.join(" ");
@@ -1601,8 +1631,12 @@ impl CatalogDb {
                  LIMIT ?2",
             )?;
             stmt.bind_str(1, &match_expr)?;
-            // Fetch extra headroom when post-filtering by scope or short terms
-            let fetch_limit = if scope_prefix.is_some() || !short_pos.is_empty() || !short_neg.is_empty() {
+            // Fetch extra headroom when post-filtering by scope, short terms, or exact quoted fields
+            let fetch_limit = if scope_prefix.is_some()
+                || !short_pos.is_empty()
+                || !short_neg.is_empty()
+                || need_verbatim_check
+            {
                 (max_rows * 4).min(50_000)
             } else {
                 max_rows
@@ -1610,6 +1644,7 @@ impl CatalogDb {
             stmt.bind_i64(2, fetch_limit)?;
 
             while stmt.step()? == StepResult::Row {
+                let id_thumb = stmt.col_i64(0);
                 let dir = stmt.col_str(1);
                 if let Some((ref pref, recursive)) = scope_prefix {
                     if !matches_scope_dir(&dir, pref, recursive) {
@@ -1617,22 +1652,25 @@ impl CatalogDb {
                     }
                 }
                 let name = stmt.col_str(2);
+                let filetype = stmt.col_str(3);
+                let annotation = stmt.col_str(4);
                 if !short_pos.is_empty() || !short_neg.is_empty() {
                     let haystack = format!(
-                        "{} {} {} {} {}",
-                        name,
-                        stmt.col_str(3),
-                        stmt.col_str(4),
-                        stmt.col_str(5),
-                        dir
+                        "{name} {filetype} {annotation} {} {dir}",
+                        stmt.col_str(5)
                     )
                     .to_ascii_lowercase();
-                    if !short_pos.iter().all(|t| haystack.contains(t)) {
+                    if !short_pos.iter().all(|(_, t)| haystack.contains(t)) {
                         continue;
                     }
-                    if short_neg.iter().any(|t| haystack.contains(t)) {
+                    if short_neg.iter().any(|(q, t)| !q && haystack.contains(t)) {
                         continue;
                     }
+                }
+                if need_verbatim_check
+                    && !matches_verbatim_fields(&self.conn, id_thumb, &name, &filetype, &annotation, &dir)
+                {
+                    continue;
                 }
                 out.push(PathBuf::from(dir).join(name));
                 if out.len() >= limit {
@@ -1642,38 +1680,42 @@ impl CatalogDb {
         } else {
             // Only short (1-2 char) terms or negative-only terms: scan FTS5 text table cleanly
             let mut stmt = self.conn.prepare(
-                "SELECT p.dir_path, t.name, t.filetype, t.annotation, f.keywords \
+                "SELECT t.id_thumb, p.dir_path, t.name, t.filetype, t.annotation, f.keywords \
                  FROM search_fts f \
                  JOIN thumbnails t ON t.id_thumb = f.rowid \
                  JOIN paths p ON p.id_path = t.id_path \
                  ORDER BY t.name_lower ASC",
             )?;
             while stmt.step()? == StepResult::Row {
-                let dir = stmt.col_str(0);
+                let id_thumb = stmt.col_i64(0);
+                let dir = stmt.col_str(1);
                 if let Some((ref pref, recursive)) = scope_prefix {
                     if !matches_scope_dir(&dir, pref, recursive) {
                         continue;
                     }
                 }
-                let name = stmt.col_str(1);
+                let name = stmt.col_str(2);
+                let filetype = stmt.col_str(3);
+                let annotation = stmt.col_str(4);
                 let haystack = format!(
-                    "{} {} {} {} {}",
-                    name,
-                    stmt.col_str(2),
-                    stmt.col_str(3),
-                    stmt.col_str(4),
-                    dir
+                    "{name} {filetype} {annotation} {} {dir}",
+                    stmt.col_str(5)
                 )
                 .to_ascii_lowercase();
-                if !short_pos.iter().all(|t| haystack.contains(t)) {
+                if !short_pos.iter().all(|(_, t)| haystack.contains(t)) {
                     continue;
                 }
-                if short_neg.iter().any(|t| haystack.contains(t)) {
+                if short_neg.iter().any(|(q, t)| !q && haystack.contains(t)) {
                     continue;
                 }
                 if fts_neg
                     .iter()
                     .any(|q| haystack.contains(&q.trim_matches('"').to_ascii_lowercase()))
+                {
+                    continue;
+                }
+                if need_verbatim_check
+                    && !matches_verbatim_fields(&self.conn, id_thumb, &name, &filetype, &annotation, &dir)
                 {
                     continue;
                 }
@@ -2865,25 +2907,39 @@ fn decode_visual_sig(bytes: &[u8]) -> Option<VisualSignature> {
     })
 }
 
-/// Parses a search query into `(is_negated, term)` pairs, respecting `"quoted phrases"` and `-negation`.
-fn parse_search_tokens(query: &str) -> Vec<(bool, String)> {
+/// A parsed search token: unquoted words match independently as keywords, while
+/// `"quoted phrases"` match verbatim as a contiguous substring. Prefix `-` excludes matches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchToken {
+    pub negated: bool,
+    pub quoted: bool,
+    pub text: String,
+}
+
+/// Parses a search query into individual keyword tokens and `"verbatim quoted phrases"`.
+pub fn parse_search_tokens(query: &str) -> Vec<SearchToken> {
     let mut out = Vec::new();
     let chars: Vec<char> = query.chars().collect();
     let mut i = 0;
     while i < chars.len() {
-        while i < chars.len() && chars[i].is_whitespace() {
+        while i < chars.len() && (chars[i].is_whitespace() || chars[i] == ',' || chars[i] == ';') {
             i += 1;
         }
         if i >= chars.len() {
             break;
         }
-        let mut neg = false;
-        if chars[i] == '-' && i + 1 < chars.len() && !chars[i + 1].is_whitespace() {
-            neg = true;
+        let mut negated = false;
+        if chars[i] == '-'
+            && i + 1 < chars.len()
+            && !chars[i + 1].is_whitespace()
+            && chars[i + 1] != ','
+            && chars[i + 1] != ';'
+        {
+            negated = true;
             i += 1;
         }
         let mut tok = String::new();
-        if i < chars.len() && chars[i] == '"' {
+        let quoted = if i < chars.len() && chars[i] == '"' {
             i += 1;
             while i < chars.len() && chars[i] != '"' {
                 tok.push(chars[i]);
@@ -2892,15 +2948,26 @@ fn parse_search_tokens(query: &str) -> Vec<(bool, String)> {
             if i < chars.len() && chars[i] == '"' {
                 i += 1;
             }
+            true
         } else {
-            while i < chars.len() && !chars[i].is_whitespace() {
+            while i < chars.len()
+                && !chars[i].is_whitespace()
+                && chars[i] != ','
+                && chars[i] != ';'
+                && chars[i] != '"'
+            {
                 tok.push(chars[i]);
                 i += 1;
             }
-        }
+            false
+        };
         let trimmed = tok.trim();
-        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("AND") {
-            out.push((neg, trimmed.to_string()));
+        if !trimmed.is_empty() && (quoted || !trimmed.eq_ignore_ascii_case("AND")) {
+            out.push(SearchToken {
+                negated,
+                quoted,
+                text: trimmed.to_string(),
+            });
         }
     }
     out
@@ -3270,6 +3337,42 @@ mod tests {
         // Multi-word AND + negation
         let r_no_draft = db.search_catalog("sunset nature -draft", None, 100).unwrap();
         assert_eq!(r_no_draft, vec![f1.clone()]);
+
+        // Unquoted words match independently in any order across filename & keywords
+        let r_reordered = db.search_catalog("badge vector", None, 100).unwrap();
+        assert_eq!(r_reordered, vec![f3.clone()]);
+
+        // Quoted phrase requires exact verbatim sequence inside a single field
+        // ("vector badge" are two separate keywords on f3, NOT a single verbatim phrase!)
+        let r_quoted_split = db.search_catalog("\"vector badge\"", None, 100).unwrap();
+        assert!(
+            r_quoted_split.is_empty(),
+            "quoted phrase should not bridge two separate keywords: {r_quoted_split:?}"
+        );
+
+        // Quoted verbatim substring inside filename succeeds
+        let r_quoted_exact = db.search_catalog("\"Sunset_Landscape\"", None, 100).unwrap();
+        assert_eq!(r_quoted_exact, vec![f1.clone()]);
+
+        // Multi-word quoted phrase with space in annotation matches verbatim, while reversed does not
+        db.set_annotation(&f1, "warm golden sky").unwrap();
+        assert_eq!(
+            db.search_catalog("\"warm golden\"", None, 100).unwrap(),
+            vec![f1.clone()]
+        );
+        assert!(db
+            .search_catalog("\"golden warm\"", None, 100)
+            .unwrap()
+            .is_empty());
+        // Unquoted reversed words DO match individually
+        assert_eq!(
+            db.search_catalog("golden warm", None, 100).unwrap(),
+            vec![f1.clone()]
+        );
+
+        // Negated quoted phrase only excludes exact phrase, not split words
+        let r_neg_quoted = db.search_catalog("badge -\"vector badge\"", None, 100).unwrap();
+        assert_eq!(r_neg_quoted, vec![f3.clone()]);
 
         // Short 2-char fallback
         let r_3d = db.search_catalog("3d", None, 100).unwrap();

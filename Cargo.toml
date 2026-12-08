@@ -1,6 +1,6 @@
 [package]
 name = "thumbcraft"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "Thumbnail viewer and cataloging studio with Ghostscript integration, CDR thumbnail & keyword extraction, and modern format support"
 

@@ -73,7 +73,10 @@ fn main() -> eframe::Result<()> {
 
     let is_screenshot = screenshot_path.is_some();
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("ThumbCraft Studio — Thumbnail Viewer & CDR Catalog")
+        .with_title(format!(
+            "ThumbCraft Studio v{} — Thumbnail Viewer & CDR Catalog",
+            env!("CARGO_PKG_VERSION")
+        ))
         .with_inner_size([1360.0, 860.0])
         .with_min_inner_size([900.0, 600.0]);
     if let Some(icon) = load_app_icon() {

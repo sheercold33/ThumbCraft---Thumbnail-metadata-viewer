@@ -4054,14 +4054,21 @@ impl eframe::App for ThumbCraftApp {
                             .on_hover_text(
                                 "Each word matches independently as a keyword (AND). Wrap words in \"quotes\" for exact verbatim phrases, or prefix with - to exclude. Press Enter for full DB search.",
                             );
-                        let trigger_db_search = (search_edit.lost_focus()
-                            && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                            || ui
-                                .button("DB")
-                                .on_hover_text(
-                                    "Search entire SQLite FTS5 catalog (supports substrings, multi-word AND, \"phrases\", -exclude)",
-                                )
-                                .clicked();
+                        let trigger_db_search = search_edit.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let can_clear_search = !self.search_query.is_empty()
+                            || matches!(self.browse_source, BrowseSource::Search(_));
+                        if ui
+                            .add_enabled(can_clear_search, egui::Button::new("X"))
+                            .on_hover_text("Clear search")
+                            .clicked()
+                        {
+                            self.search_query.clear();
+                            if matches!(self.browse_source, BrowseSource::Search(_)) {
+                                let back_dir = self.last_folder_context.clone();
+                                self.open_folder(back_dir);
+                            }
+                        }
                         if trigger_db_search && !self.search_query.trim().is_empty() {
                             let q = self.search_query.clone();
                             self.open_search_view(q);

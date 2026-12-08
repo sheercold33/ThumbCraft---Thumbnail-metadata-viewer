@@ -1868,13 +1868,15 @@ fn show_details_view(
                     Color32::TRANSPARENT
                 };
 
+                let inner_h = row_h - 4.0;
                 egui::Frame::NONE
                     .fill(row_bg)
                     .inner_margin(egui::Margin::symmetric(6, 2))
                     .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.set_min_height(row_h - 4.0);
-                        ui.horizontal_centered(|ui| {
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(ui.available_width(), inner_h),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
                             // Resizable thumbnail cell
                             let (thumb_box, r_img) = ui.allocate_exact_size(
                                 Vec2::new(thumb_col_w, thumb_sz),

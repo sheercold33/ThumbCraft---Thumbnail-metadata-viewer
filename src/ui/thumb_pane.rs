@@ -765,8 +765,15 @@ fn show_grid_view(
     } else {
         None
     };
-    let (ctrl_held, shift_held, alt_held) =
+    let (ctrl_held, shift_held, egui_alt_held) =
         ui.input(|i| (i.modifiers.ctrl, i.modifiers.shift, i.modifiers.alt));
+    #[cfg(windows)]
+    let alt_held = {
+        let _ = egui_alt_held;
+        crate::drag_drop::is_alt_key_down()
+    };
+    #[cfg(not(windows))]
+    let alt_held = egui_alt_held;
     let mut prefetch_range: Option<std::ops::Range<usize>> = None;
     let mut cold_icons_loaded = 0usize;
     let mut need_more_icons = false;
@@ -1007,7 +1014,9 @@ fn show_grid_view(
     }
     if let Some(idx) = double_clicked_idx {
         app.select_item(idx);
-        app.open_selected_externally();
+        if app.allow_double_click_open() {
+            app.open_selected_externally();
+        }
     }
     context_action
 }
@@ -1667,8 +1676,15 @@ fn show_details_view(
     } else {
         None
     };
-    let (ctrl_held, shift_held, alt_held) =
+    let (ctrl_held, shift_held, egui_alt_held) =
         ui.input(|i| (i.modifiers.ctrl, i.modifiers.shift, i.modifiers.alt));
+    #[cfg(windows)]
+    let alt_held = {
+        let _ = egui_alt_held;
+        crate::drag_drop::is_alt_key_down()
+    };
+    #[cfg(not(windows))]
+    let alt_held = egui_alt_held;
     let mut prefetch_range: Option<std::ops::Range<usize>> = None;
     let mut cold_icons_loaded = 0usize;
     let mut need_more_icons = false;
@@ -2125,7 +2141,9 @@ fn show_details_view(
     }
     if let Some(i) = dbl_clicked {
         app.select_item(i);
-        app.open_selected_externally();
+        if app.allow_double_click_open() {
+            app.open_selected_externally();
+        }
     }
     context_action
 }
@@ -2190,8 +2208,15 @@ fn show_filmstrip_view(
     } else {
         None
     };
-    let (ctrl_held, shift_held, alt_held) =
+    let (ctrl_held, shift_held, egui_alt_held) =
         ui.input(|i| (i.modifiers.ctrl, i.modifiers.shift, i.modifiers.alt));
+    #[cfg(windows)]
+    let alt_held = {
+        let _ = egui_alt_held;
+        crate::drag_drop::is_alt_key_down()
+    };
+    #[cfg(not(windows))]
+    let alt_held = egui_alt_held;
     let filmstrip_captions = crate::config::CaptionOptions {
         show_name: true,
         show_size: false,
@@ -2395,7 +2420,9 @@ fn show_filmstrip_view(
     }
     if let Some(i) = dbl {
         app.select_item(i);
-        app.open_selected_externally();
+        if app.allow_double_click_open() {
+            app.open_selected_externally();
+        }
     }
     context_action
 }

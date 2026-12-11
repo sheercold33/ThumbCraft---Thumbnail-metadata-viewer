@@ -32,6 +32,37 @@ pub fn is_primary_mouse_button_down() -> bool {
     }
 }
 
+/// Caches the application's active native window handle (HWND on Windows) so post-drag cleanup
+/// still knows which window to notify even if `Alt+Tab` moved foreground focus elsewhere.
+pub fn cache_active_window_handle() {
+    #[cfg(windows)]
+    {
+        win_ole_dnd::cache_active_window_handle();
+    }
+}
+
+/// Returns `true` if the physical Alt key is currently held down at the OS level (avoids stale
+/// `Alt` modifier state left behind by `Alt+Tab` focus transitions).
+pub fn is_alt_key_down() -> bool {
+    #[cfg(windows)]
+    {
+        win_ole_dnd::is_alt_key_down()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Posts a clean `WM_LBUTTONUP` to ThumbCraft's cached window if the physical primary mouse button
+/// is up, self-healing any missed release after OLE `DoDragDrop` or `Alt+Tab` focus transitions.
+pub fn release_stuck_primary_mouse() {
+    #[cfg(windows)]
+    {
+        win_ole_dnd::release_stuck_primary_mouse();
+    }
+}
+
 /// Returns `true` if a window-switching modifier key (Alt or Win) is currently held down
 /// at the OS level, allowing immediate handoff to native OLE `DoDragDrop` before Alt+Tab
 /// switches focus away from the window.
@@ -71,7 +102,9 @@ mod win_ole_dnd {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+    static CACHED_APP_HWND: AtomicUsize = AtomicUsize::new(0);
 
     const S_OK: i32 = 0;
     const S_FALSE: i32 = 1;
@@ -285,6 +318,7 @@ mod win_ole_dnd {
     #[link(name = "user32")]
     extern "system" {
         fn GetActiveWindow() -> *mut c_void;
+        fn IsWindow(hwnd: *mut c_void) -> i32;
         fn ReleaseCapture() -> i32;
         fn GetAsyncKeyState(v_key: i32) -> i16;
         fn GetSystemMetrics(n_index: i32) -> i32;
@@ -292,6 +326,30 @@ mod win_ole_dnd {
         fn GetCursorPos(lp_point: *mut Point) -> i32;
         fn GetClientRect(hwnd: *mut c_void, lp_rect: *mut Rect) -> i32;
         fn ClientToScreen(hwnd: *mut c_void, lp_point: *mut Point) -> i32;
+    }
+
+    pub fn cache_active_window_handle() {
+        unsafe {
+            let hwnd = GetActiveWindow();
+            if !hwnd.is_null() && IsWindow(hwnd) != 0 {
+                CACHED_APP_HWND.store(hwnd as usize, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn resolve_app_hwnd() -> *mut c_void {
+        unsafe {
+            let active = GetActiveWindow();
+            if !active.is_null() && IsWindow(active) != 0 {
+                CACHED_APP_HWND.store(active as usize, Ordering::Relaxed);
+                return active;
+            }
+            let cached = CACHED_APP_HWND.load(Ordering::Relaxed) as *mut c_void;
+            if !cached.is_null() && IsWindow(cached) != 0 {
+                return cached;
+            }
+            std::ptr::null_mut()
+        }
     }
 
     pub fn is_primary_mouse_button_down() -> bool {
@@ -305,6 +363,10 @@ mod win_ole_dnd {
         }
     }
 
+    pub fn is_alt_key_down() -> bool {
+        unsafe { ((GetAsyncKeyState(VK_MENU) as u16) & 0x8000) != 0 }
+    }
+
     pub fn is_switch_modifier_down() -> bool {
         unsafe {
             let down = |vk: i32| ((GetAsyncKeyState(vk) as u16) & 0x8000) != 0;
@@ -312,9 +374,23 @@ mod win_ole_dnd {
         }
     }
 
+    pub fn release_stuck_primary_mouse() {
+        if is_primary_mouse_button_down() {
+            return;
+        }
+        let hwnd = resolve_app_hwnd();
+        if hwnd.is_null() {
+            return;
+        }
+        unsafe {
+            ReleaseCapture();
+            PostMessageW(hwnd, WM_LBUTTONUP, 0, 0);
+        }
+    }
+
     pub fn is_cursor_outside_active_window() -> bool {
         unsafe {
-            let hwnd = GetActiveWindow();
+            let hwnd = resolve_app_hwnd();
             if hwnd.is_null() {
                 return false;
             }
@@ -488,7 +564,7 @@ mod win_ole_dnd {
 
     pub fn do_shell_file_drag(paths: &[PathBuf]) -> Result<DragOutcome, String> {
         let _ole = OleGuard::init()?;
-        let active_hwnd = unsafe { GetActiveWindow() };
+        let target_hwnd = resolve_app_hwnd();
         let data_obj = create_shell_data_object(paths)?;
         let drop_source = create_drop_source();
 
@@ -506,10 +582,11 @@ mod win_ole_dnd {
             release_com(data_obj);
             release_com(drop_source);
             ReleaseCapture();
-            // DoDragDrop consumes WM_LBUTTONUP inside its modal loop; notify our window so winit/egui
-            // cleanly releases pointer state and never sticks in a phantom drag.
-            if !active_hwnd.is_null() && ((GetAsyncKeyState(VK_LBUTTON) as u16) & 0x8000) == 0 {
-                PostMessageW(active_hwnd, WM_LBUTTONUP, 0, 0);
+            // DoDragDrop consumes WM_LBUTTONUP inside its modal loop; always notify ThumbCraft's
+            // resolved HWND (even if Alt+Tab shifted foreground focus before DoDragDrop began) so
+            // winit/egui cleanly releases pointer state and never sticks in a phantom drag.
+            if !target_hwnd.is_null() && !is_primary_mouse_button_down() {
+                PostMessageW(target_hwnd, WM_LBUTTONUP, 0, 0);
             }
         }
 

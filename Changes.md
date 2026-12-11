@@ -24,6 +24,9 @@ All notable changes to **ThumbCraft Studio** are documented in this file.
 - Fixed vertical smear and alpha edge fringing when CPU-downscaling portrait thumbnails.
 - Fixed JPEG XL (`.jxl`) thumbnail encoding/decoding reliability for multi-group RGBA images.
 - Fixed **Reveal in Windows Explorer** using native `SHOpenFolderAndSelectItems` so files with spaces, commas, or brackets highlight accurately instead of opening the Documents folder.
+- Fixed Details view row layout so all visible files display cleanly at any resized thumbnail size.
+- Fixed click+drag becoming unresponsive after external OLE drag-and-drop and `Alt+Tab` restore by caching ThumbCraft's native `HWND` for reliable post-drag `WM_LBUTTONUP` cleanup, querying real OS `Alt` state during drags/marquee, and resetting/self-healing stale pointer state on focus restore.
+- Fixed slow `.cdr` opening and duplicate CorelDRAW instances by routing CorelDRAW files and `CorelDrw.exe` launches directly into any running CorelDRAW instance via COM Automation (`GetActiveObject` → `OpenDocument`, with `CORELDRW_MOS` DDE fallback) on a non-blocking background thread.
 
 ---
 

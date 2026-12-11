@@ -4,6 +4,7 @@ mod catalog;
 mod cdr;
 mod clipboard;
 mod config;
+mod corel_open;
 mod cpt;
 mod dds;
 mod decoder;

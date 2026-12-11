@@ -13,6 +13,7 @@ use crate::clipboard::{self, ClipboardOp};
 use crate::config::{
     AppSettings, AppTheme, LayoutPreset, SearchScope, SortField, ViewMode, MAX_MD5_FILE_KB,
 };
+use crate::corel_open;
 use crate::decoder::{self, ImageFilter};
 use crate::drag_drop::{self, DragOutcome};
 use crate::folder_watch::FolderWatcher;
@@ -296,9 +297,15 @@ pub struct ThumbCraftApp {
     pub scroll_to_selected: bool,
     pub last_thumb_scroll_offset: f32,
 
-    // Marquee box multi-select & clipboard cut tracking
+    // Marquee box multi-select, focus tracking & clipboard cut tracking
     pub marquee: Option<MarqueeState>,
     pub cut_clipboard_paths: HashSet<PathBuf>,
+    pub was_window_focused: bool,
+    pub was_window_minimized: bool,
+    /// Number of genuine primary mouse presses seen since last focus regain or external drag.
+    /// Requires `>= 2` so a synthetic post-drag `WM_LBUTTONUP` + single click after `Alt+Tab`
+    /// can never accidentally trigger a double-click open.
+    pub clicks_since_focus_or_drag: u8,
 
     // Known File Types preferences editor drafts
     pub ft_filter: String,
@@ -503,6 +510,9 @@ impl ThumbCraftApp {
             last_thumb_scroll_offset: 0.0,
             marquee: None,
             cut_clipboard_paths: HashSet::new(),
+            was_window_focused: true,
+            was_window_minimized: false,
+            clicks_since_focus_or_drag: 0,
             ft_filter: String::new(),
             ft_only_assigned: false,
             ft_new_ext: String::new(),
@@ -1301,17 +1311,36 @@ impl ThumbCraftApp {
             );
             return;
         }
-        match open::that(path) {
-            Ok(()) => {
-                self.push_log(format!(
-                    "Opened externally: {}",
-                    path.file_name().and_then(|n| n.to_str()).unwrap_or("")
-                ));
-            }
-            Err(e) => {
-                self.push_log(format!("External open failed: {e}"));
-            }
+
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        corel_open::allow_foreground_switch();
+        let path_owned = path.to_path_buf();
+
+        if corel_open::is_coreldraw_doc_path(path) {
+            self.push_log(format!("Opening {fname} in CorelDRAW..."));
+            std::thread::spawn(move || {
+                if matches!(
+                    corel_open::try_open_in_running_coreldraw(
+                        std::slice::from_ref(&path_owned),
+                        None,
+                    ),
+                    Ok(true)
+                ) {
+                    return;
+                }
+                let _ = open::that(&path_owned);
+            });
+            return;
         }
+
+        self.push_log(format!("Opened externally: {fname}"));
+        std::thread::spawn(move || {
+            let _ = open::that(&path_owned);
+        });
     }
 
     /// Launches an external executable with optional CLI arguments (supporting `{file}` placeholder
@@ -1329,6 +1358,49 @@ impl ThumbCraftApp {
         let exe = exe_raw.trim().trim_matches('"');
         let arg_templates = split_cli_args(args_raw);
         let has_placeholder = arg_templates.iter().any(|a| a.contains("{file}"));
+
+        // CorelDRAW spawns a brand-new instance whenever `CorelDrw.exe` is invoked directly via
+        // CreateProcess. First route through an already-running CorelDRAW instance via COM/DDE so
+        // it opens instantaneously in the existing window, only spawning `CorelDrw.exe` if none is open.
+        if corel_open::is_coreldraw_exe(exe) {
+            corel_open::allow_foreground_switch();
+            let exe_owned = exe.to_string();
+            let paths_owned = paths.to_vec();
+            self.push_log(format!(
+                "Opening {} file(s) in {label}...",
+                paths_owned.len()
+            ));
+            std::thread::spawn(move || {
+                if matches!(
+                    corel_open::try_open_in_running_coreldraw(&paths_owned, Some(&exe_owned)),
+                    Ok(true)
+                ) {
+                    return;
+                }
+                if has_placeholder {
+                    for p in &paths_owned {
+                        let p_str = p.to_string_lossy();
+                        let mut cmd = std::process::Command::new(&exe_owned);
+                        for tok in &arg_templates {
+                            cmd.arg(tok.replace("{file}", &p_str));
+                        }
+                        if cmd.spawn().is_err() {
+                            break;
+                        }
+                    }
+                } else {
+                    let mut cmd = std::process::Command::new(&exe_owned);
+                    for tok in &arg_templates {
+                        cmd.arg(tok);
+                    }
+                    for p in &paths_owned {
+                        cmd.arg(p);
+                    }
+                    let _ = cmd.spawn();
+                }
+            });
+            return;
+        }
 
         if has_placeholder {
             let mut ok_count = 0usize;
@@ -1714,10 +1786,15 @@ impl ThumbCraftApp {
         !key.is_empty() && self.scanned_folders.contains(&key)
     }
 
+    pub fn allow_double_click_open(&self) -> bool {
+        self.clicks_since_focus_or_drag >= 2
+    }
+
     pub fn start_external_drag_paths(&mut self, paths: Vec<PathBuf>) {
         if paths.is_empty() {
             return;
         }
+        self.clicks_since_focus_or_drag = 0;
         match drag_drop::start_file_drag(&paths) {
             Ok(DragOutcome::Dropped) => {
                 if paths.len() == 1 {
@@ -3550,6 +3627,14 @@ impl ThumbCraftApp {
             )
         });
         let os_primary_down = drag_drop::is_primary_mouse_button_down();
+        // On Windows, query real OS Alt/Win key state instead of egui's cached `modifiers.alt`,
+        // which can get stuck `true` after Alt+Tab focus transitions.
+        #[cfg(windows)]
+        let switch_mod = {
+            let _ = alt_mod;
+            drag_drop::is_switch_modifier_down()
+        };
+        #[cfg(not(windows))]
         let switch_mod = alt_mod || drag_drop::is_switch_modifier_down();
 
         if esc {
@@ -3589,6 +3674,7 @@ impl ThumbCraftApp {
             self.internal_drag_hover_dir = None;
             self.drag_candidate = None;
             self.start_external_drag_paths(files);
+            ctx.request_repaint();
             return;
         }
 
@@ -3699,6 +3785,51 @@ impl eframe::App for ThumbCraftApp {
         self.ui_frame = self.ui_frame.saturating_add(1);
         self.egui_ctx = Some(ctx.clone());
         self.internal_drag_hover_dir = None;
+
+        // Track focus/minimize transitions, cache native HWND for reliable post-DoDragDrop cleanup,
+        // and self-heal any phantom stuck mouse-down state left behind after Alt+Tab / external drags.
+        let (focused, screen_rect, egui_primary_down, egui_primary_pressed) = ctx.input(|i| {
+            (
+                i.viewport().focused.unwrap_or(true),
+                i.screen_rect(),
+                i.pointer.primary_down(),
+                i.pointer.primary_pressed(),
+            )
+        });
+        let is_minimized = screen_rect.width() < 2.0 || screen_rect.height() < 2.0;
+        if focused && !is_minimized {
+            drag_drop::cache_active_window_handle();
+        }
+        let os_primary_down = drag_drop::is_primary_mouse_button_down();
+        let regained_focus =
+            (focused && !self.was_window_focused) || (!is_minimized && self.was_window_minimized);
+        if regained_focus || !focused || is_minimized {
+            self.clicks_since_focus_or_drag = 0;
+        }
+        if regained_focus {
+            if !os_primary_down {
+                self.drag_candidate = None;
+                self.marquee = None;
+                if egui_primary_down {
+                    drag_drop::release_stuck_primary_mouse();
+                }
+            }
+            ctx.request_repaint();
+        } else if focused
+            && egui_primary_down
+            && !os_primary_down
+            && self.internal_drag_files.is_empty()
+        {
+            self.drag_candidate = None;
+            self.marquee = None;
+            self.clicks_since_focus_or_drag = 0;
+            drag_drop::release_stuck_primary_mouse();
+            ctx.request_repaint();
+        } else if focused && !is_minimized && egui_primary_pressed {
+            self.clicks_since_focus_or_drag = self.clicks_since_focus_or_drag.saturating_add(1);
+        }
+        self.was_window_focused = focused;
+        self.was_window_minimized = is_minimized;
         let pal = if self.applied_theme != Some(self.settings.theme) {
             let p = theme::apply_theme(ctx, self.settings.theme);
             self.applied_theme = Some(self.settings.theme);
